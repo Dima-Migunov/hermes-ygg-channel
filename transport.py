@@ -54,6 +54,16 @@ ERR_RESPONSE_TOO_LARGE = "response_too_large"
 ERR_TIMEOUT = "timeout"
 ERR_INTERNAL = "internal_error"
 
+MAX_MODEL_PROVIDERS = 100
+MAX_MODELS_PER_PROVIDER = 500
+MAX_MODEL_IDS = 5000
+MAX_MODEL_CATALOG_BYTES = MAX_FRAME_BYTES
+MAX_MODEL_PROVIDER_SLUG = 128
+MAX_MODEL_PROVIDER_NAME = 200
+MAX_MODEL_ID = 256
+MAX_MODEL_CURRENT = 256
+MAX_MODEL_TOTAL = 1_000_000
+
 ERROR_VALUES = frozenset(
     {
         ERR_INVALID_PROMPT,
@@ -624,6 +634,90 @@ def hello_frame(features: Iterable[str] = ()) -> dict:
     }
 
 
+def clean_model_provider(entry: Any) -> Optional[dict]:
+    """One bounded provider row, or None when a required field is malformed."""
+    if not isinstance(entry, dict):
+        return None
+    slug = entry.get("slug")
+    if not isinstance(slug, str) or not slug or len(slug) > MAX_MODEL_PROVIDER_SLUG:
+        return None
+    name = entry.get("name")
+    if not isinstance(name, str) or len(name) > MAX_MODEL_PROVIDER_NAME:
+        return None
+    models = entry.get("models")
+    if not isinstance(models, (list, tuple)):
+        return None
+    total_models = entry.get("total_models")
+    if type(total_models) is not int or not 0 <= total_models <= MAX_MODEL_TOTAL:
+        return None
+    is_current = entry.get("is_current")
+    if not isinstance(is_current, bool):
+        return None
+    return {
+        "slug": slug,
+        "name": name,
+        "models": [
+            model
+            for model in models
+            if isinstance(model, str) and 0 < len(model) <= MAX_MODEL_ID
+        ],
+        "total_models": total_models,
+        "is_current": is_current,
+    }
+
+
+def clean_model_catalog(catalog: Any) -> Optional[dict]:
+    """Bounded `models` frame, or None when the catalog source is unavailable."""
+    if not isinstance(catalog, dict):
+        return None
+    rows = catalog.get("providers")
+    if not isinstance(rows, (list, tuple)):
+        return None
+    current_model = catalog.get("current_model")
+    current_provider = catalog.get("current_provider")
+    current_model = (
+        current_model[:MAX_MODEL_CURRENT] if isinstance(current_model, str) else ""
+    )
+    current_provider = (
+        current_provider[:MAX_MODEL_CURRENT]
+        if isinstance(current_provider, str)
+        else ""
+    )
+
+    providers: list[dict] = []
+    remaining = MAX_MODEL_IDS
+    for entry in rows:
+        if len(providers) >= MAX_MODEL_PROVIDERS or remaining <= 0:
+            break
+        cleaned = clean_model_provider(entry)
+        if cleaned is None:
+            continue
+        cleaned["models"] = cleaned["models"][:MAX_MODELS_PER_PROVIDER][:remaining]
+        remaining -= len(cleaned["models"])
+        providers.append(cleaned)
+
+    frame = {
+        "type": "models",
+        "providers": providers,
+        "current_model": current_model,
+        "current_provider": current_provider,
+    }
+    while True:
+        try:
+            encoded = encode_frame(frame)
+        except (TypeError, ValueError):
+            return None
+        if len(encoded) <= MAX_MODEL_CATALOG_BYTES:
+            return frame
+        if providers and providers[-1]["models"]:
+            providers[-1]["models"].pop()
+            continue
+        if providers:
+            providers.pop()
+            continue
+        return None
+
+
 def start_frame(session_id: str) -> dict:
     return {"type": "start", "session_id": session_id}
 
@@ -634,6 +728,11 @@ def delta_frame(content: str) -> dict:
 
 def done_frame() -> dict:
     return {"type": "done"}
+
+
+def models_frame(catalog: dict) -> Optional[dict]:
+    """Bounded `models` frame, or None when the catalog cannot fit a frame."""
+    return clean_model_catalog(catalog)
 
 
 def error_frame(message: str) -> dict:
@@ -713,6 +812,30 @@ class Prompt:
     text: str
 
 
+def _parse_session_id(payload: dict) -> str:
+    session_id = payload.get("session_id")
+    if session_id is None:
+        return DEFAULT_SESSION_ID
+    if not isinstance(session_id, str):
+        raise PromptError(ERR_INVALID_PROMPT)
+    session_id = session_id.strip() or DEFAULT_SESSION_ID
+    if not SESSION_ID_RE.match(session_id):
+        raise PromptError(ERR_INVALID_PROMPT)
+    return session_id
+
+
+def parse_models_request(raw: bytes) -> Optional[str]:
+    """Session id for a `models` request, or None when the frame is not one."""
+    if len(raw) > MAX_FRAME_BYTES:
+        raise PromptError(
+            ERR_PROMPT_TOO_LARGE, "models request exceeds the size limit"
+        )
+    frame = decode_frame(raw)
+    if frame.get("type") != "models":
+        return None
+    return _parse_session_id(frame)
+
+
 def parse_prompt(raw: bytes) -> Prompt:
     frame = decode_frame(raw)
     if frame.get("type") != "prompt":
@@ -720,14 +843,7 @@ def parse_prompt(raw: bytes) -> Prompt:
     text = frame.get("text")
     if not isinstance(text, str) or not text:
         raise PromptError(ERR_INVALID_PROMPT)
-    session_id = frame.get("session_id")
-    if session_id is None:
-        session_id = DEFAULT_SESSION_ID
-    if not isinstance(session_id, str):
-        raise PromptError(ERR_INVALID_PROMPT)
-    session_id = session_id.strip() or DEFAULT_SESSION_ID
-    if not SESSION_ID_RE.match(session_id):
-        raise PromptError(ERR_INVALID_PROMPT)
+    session_id = _parse_session_id(frame)
     return Prompt(session_id=session_id, text=text)
 
 
@@ -962,6 +1078,9 @@ class ChannelServer:
         self.config = config
         self.allowlist = allowlist
         self.prompt_handler = prompt_handler
+        self.model_catalog_provider: Optional[
+            Callable[[str, str], Awaitable[Any]]
+        ] = None
         self.quotas = quotas or Quotas(
             config.max_prompts_per_client, config.max_prompts_per_minute
         )
@@ -1076,23 +1195,14 @@ class ChannelServer:
             await self._send(writer, error_frame(ERR_INVALID_PROMPT))
             return
 
-        if not await self._send(writer, hello_frame()):
+        if not await self._send(
+            writer,
+            hello_frame(["models"] if self.model_catalog_provider is not None else []),
+        ):
             return
 
-        try:
-            prompt_raw = await self._read_before(reader, deadline)
-            if prompt_raw is None:
-                return
-            prompt = parse_prompt(prompt_raw)
-        except asyncio.TimeoutError:
-            await self._send(writer, error_frame(ERR_TIMEOUT))
-            return
-        except FrameTooLarge:
-            await self._send(writer, error_frame(ERR_PROMPT_TOO_LARGE))
-            return
-        except PromptError:
-            self._log_rejection(ERR_INVALID_PROMPT)
-            await self._send(writer, error_frame(ERR_INVALID_PROMPT))
+        prompt = await self._read_prompt_frame(reader, writer, client_key)
+        if prompt is None:
             return
 
         refusal = self.quotas.acquire(client_key)
@@ -1136,6 +1246,50 @@ class ChannelServer:
             drain.cancel()
             self._sessions.pop(chat_id, None)
             self.quotas.release(client_key)
+
+    async def _read_prompt_frame(
+        self, reader: Any, writer: Any, client_key: str
+    ) -> Optional[Prompt]:
+        """Reads an optional models request, then the one prompt for this exchange."""
+        while True:
+            deadline = asyncio.get_running_loop().time() + REQUEST_TIMEOUT
+            try:
+                raw = await self._read_before(reader, deadline)
+                if raw is None:
+                    return None
+                if self.model_catalog_provider is not None:
+                    session_id = parse_models_request(raw)
+                    if session_id is not None:
+                        try:
+                            catalog = await asyncio.wait_for(
+                                self.model_catalog_provider(client_key, session_id),
+                                REQUEST_TIMEOUT,
+                            )
+                        except Exception as exc:
+                            logger.debug(
+                                "ygg model catalog failed (%s)",
+                                type(exc).__name__,
+                            )
+                            await self._send(writer, error_frame(ERR_INTERNAL))
+                            return None
+                        frame = models_frame(catalog)
+                        if frame is None:
+                            await self._send(writer, error_frame(ERR_INTERNAL))
+                            return None
+                        if not await self._send(writer, frame):
+                            return None
+                        continue
+                return parse_prompt(raw)
+            except asyncio.TimeoutError:
+                await self._send(writer, error_frame(ERR_TIMEOUT))
+                return None
+            except FrameTooLarge:
+                await self._send(writer, error_frame(ERR_PROMPT_TOO_LARGE))
+                return None
+            except PromptError:
+                self._log_rejection(ERR_INVALID_PROMPT)
+                await self._send(writer, error_frame(ERR_INVALID_PROMPT))
+                return None
 
     async def _read_before(self, reader: Any, deadline: float) -> Optional[bytes]:
         timeout = deadline - asyncio.get_running_loop().time()

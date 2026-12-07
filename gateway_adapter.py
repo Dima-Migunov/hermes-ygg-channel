@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import inspect
 import logging
 from collections.abc import Mapping
 from pathlib import Path
@@ -282,6 +283,118 @@ async def deliver_message(
         service.router.release(session.chat_id)
 
 
+def _read_field(source: Any, *names: str) -> Any:
+    if source is None:
+        return None
+    for name in names:
+        try:
+            if isinstance(source, Mapping):
+                value = source.get(name)
+            else:
+                value = getattr(source, name, None)
+        except Exception:
+            value = None
+        if value is not None:
+            return value
+    return None
+
+
+def _metadata_string(value: Any) -> Optional[str]:
+    if isinstance(value, str):
+        return value
+    return None
+
+
+def _model_identity(settings: Any) -> dict:
+    identity: dict[str, Any] = {}
+    model = _metadata_string(_read_field(settings, "model", "model_name"))
+    raw_provider = _read_field(settings, "provider", "provider_name")
+    provider = _metadata_string(raw_provider)
+    if provider is None:
+        provider = _metadata_string(_read_field(raw_provider, "name", "value"))
+    if model:
+        identity["model"] = model
+    if provider:
+        identity["provider"] = provider
+    return identity
+
+
+def _model_picker_row(entry: Any, current_provider: str) -> dict:
+    models = _read_field(entry, "models")
+    total_models = _read_field(entry, "total_models")
+    if total_models is None and isinstance(models, (list, tuple)):
+        total_models = len(models)
+    slug = _read_field(entry, "slug")
+    is_current = _read_field(entry, "is_current")
+    if not isinstance(is_current, bool):
+        is_current = isinstance(slug, str) and slug == current_provider
+    return {
+        "slug": slug,
+        "name": _read_field(entry, "name"),
+        "models": models,
+        "total_models": total_models,
+        "is_current": is_current,
+    }
+
+
+def build_model_catalog_provider(adapter: Any) -> Optional[Callable[..., Any]]:
+    """Read a session's model catalog through Hermes' public accessors."""
+    settings_accessor = getattr(adapter, "get_session_model_settings", None)
+    providers_accessor = getattr(
+        adapter, "list_session_model_picker_providers", None
+    )
+    build_source = getattr(adapter, "build_source", None)
+    if (
+        not callable(settings_accessor)
+        or not callable(providers_accessor)
+        or not callable(build_source)
+    ):
+        return None
+
+    async def read_catalog(client_key: str, session_id: str) -> Any:
+        def read() -> tuple[Any, Any]:
+            source = build_source(
+                chat_id=transport.make_chat_id(client_key, session_id),
+                chat_name=client_key,
+                chat_type="dm",
+                user_id=client_key,
+                user_name=client_key[:12],
+            )
+            return settings_accessor(source), providers_accessor(
+                source,
+                max_models=transport.MAX_MODELS_PER_PROVIDER,
+                include_moa=True,
+            )
+
+        try:
+            settings, providers = await asyncio.to_thread(read)
+        except Exception as exc:
+            logger.debug(
+                "ygg model catalog accessor failed: %s", type(exc).__name__
+            )
+            return None
+        if inspect.isawaitable(settings):
+            settings = await settings
+        if inspect.isawaitable(providers):
+            providers = await providers
+        if settings is None or providers is None:
+            return None
+        if not isinstance(providers, (list, tuple)):
+            return None
+        identity = _model_identity(settings)
+        current_provider = identity.get("provider", "")
+        return {
+            "providers": [
+                _model_picker_row(entry, current_provider)
+                for entry in providers
+            ],
+            "current_model": identity.get("model", ""),
+            "current_provider": current_provider,
+        }
+
+    return read_catalog
+
+
 def _platform_entry_fields() -> set[str]:
     try:
         from gateway.platform_registry import PlatformEntry
@@ -331,6 +444,9 @@ def build_adapter_class(
                 server = await service.start(
                     build_prompt_handler(service, self, event_factory)
                 )
+                model_catalog_provider = build_model_catalog_provider(self)
+                if model_catalog_provider is not None:
+                    server.model_catalog_provider = model_catalog_provider
             except Exception as exc:
                 detail = str(exc).strip()
                 reason = type(exc).__name__

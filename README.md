@@ -145,8 +145,33 @@ def sign_hello(private_key: Ed25519PrivateKey, nonce: str) -> dict:
 An accepted hello is answered on the same connection:
 
 ```json
-{"type":"hello","protocol":1,"features":[]}
+{"type":"hello","protocol":1,"features":["models"]}
 ```
+
+`features` lists optional capabilities. `models` means the server can answer a
+bounded model catalog request before the prompt. A server without a model
+catalog advertises an empty list.
+
+### Model catalog
+
+Before its prompt, a client may request the model catalog:
+
+```json
+{"type":"models","session_id":"default"}
+```
+
+The server replies on the same connection with a bounded catalog and then waits
+for the prompt:
+
+```json
+{"type":"models","providers":[{"slug":"openai","name":"OpenAI","models":["gpt-5.1"],"total_models":1,"is_current":true}],"current_model":"gpt-5.1","current_provider":"openai"}
+```
+
+The catalog frame is capped at 64 KiB; invalid provider rows are dropped and
+models are trimmed until the frame fits. A client switches models by sending a
+normal prompt `/model <model> --provider <slug>`; the gateway streams the
+switch confirmation as an ordinary turn. The `models` frame is optional, and a
+client that never sends it behaves exactly like protocol 1.
 
 The client then sends exactly one prompt:
 
