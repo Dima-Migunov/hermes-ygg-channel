@@ -837,6 +837,7 @@ class StreamSession:
         self.cancelled = False
         self.deltas_sent = 0
         self.bytes_sent = 0
+        self.slash_prompt = False
         self._write_lock = asyncio.Lock()
 
     def _can_write(self) -> bool:
@@ -915,19 +916,30 @@ class StreamSession:
         return self.terminal
 
     async def run_turn(self, work: Awaitable[None]) -> None:
-        """Await the adapter's turn; guarantee exactly one terminal frame."""
+        """Run the adapter turn and wait for its terminal frame.
+
+        Hermes ``handle_message`` returns as soon as it has queued the turn,
+        so returning from ``work`` is not the end of the exchange: wait for the
+        gateway's terminal frame for the rest of the turn budget.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.turn_timeout
         try:
             await asyncio.wait_for(work, timeout=self.turn_timeout)
         except asyncio.TimeoutError:
             await self.fail(ERR_TIMEOUT)
+            return
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             logger.error("ygg turn failed (%s)", type(exc).__name__)
             await self.fail(ERR_INTERNAL)
-        finally:
-            if not self.terminal and not self.cancelled:
-                await self.fail(ERR_INTERNAL)
+            return
+        if self.terminal or self.cancelled:
+            return
+        remaining = max(deadline - loop.time(), 0.0)
+        if not await self.wait_terminal(timeout=remaining):
+            await self.fail(ERR_TIMEOUT)
 
 
 PromptHandler = Callable[[Prompt, StreamSession, str], Awaitable[None]]

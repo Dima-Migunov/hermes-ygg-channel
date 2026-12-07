@@ -255,6 +255,7 @@ def build_prompt_handler(
             )
         event = event_factory(text=prompt.text, source=source)
         service.router.reset(session.chat_id)
+        session.slash_prompt = prompt.text.lstrip().startswith("/")
         try:
             await adapter.handle_message(event)
         except Exception as exc:
@@ -371,7 +372,7 @@ def build_adapter_class(
             finalize = bool(meta.get("notify") or meta.get("final"))
             if meta.get("_interim_send"):
                 finalize = False
-            elif not finalize and not meta.get("expect_edits"):
+            elif not finalize and not meta.get("expect_edits") and session.slash_prompt:
                 finalize = True
             await deliver_message(service, session, content, finalize=finalize)
             return send_result(success=True, message_id=session.chat_id)

@@ -235,6 +235,31 @@ async def test_oversized_hello_line_is_refused(tmp_path):
         await server.stop()
 
 
+async def test_quiet_handler_times_out_with_a_terminal_error(tmp_path, client_key):
+    async def quiet(prompt, session, client_key):
+        del prompt, session, client_key
+
+    server = transport.ChannelServer(
+        config(tmp_path, turn_timeout=0.1),
+        allowlist(tmp_path, public_key_hex(client_key)),
+        quiet,
+    )
+    await server.start()
+    try:
+        reader, writer, nonce = await open_client(server.port)
+        await write_frame(writer, hello_frame(client_key, nonce))
+        await read_json(reader)
+        await write_frame(writer, {"type": "prompt", "text": "quiet"})
+        frames = await read_until_terminal(reader)
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await server.stop()
+
+    assert [frame["type"] for frame in frames] == ["start", "error"]
+    assert frames[-1]["message"] == transport.ERR_TIMEOUT
+
+
 async def test_echo_handler_streams_text(tmp_path, client_key):
     server = transport.ChannelServer(
         config(tmp_path),

@@ -230,11 +230,46 @@ async def test_non_streamed_single_send_is_final(tmp_path):
     session = add_session(server)
     await session.start()
 
-    await adapter.send(session.chat_id, "single answer")
+    await adapter.send(session.chat_id, "single answer", metadata={"notify": True})
 
     frames = session._writer.frames()
     assert [frame["type"] for frame in frames] == ["start", "delta", "done"]
     assert frames[1]["content"] == "single answer"
+
+
+async def test_bare_notice_does_not_finalize_a_normal_turn(tmp_path):
+    service = make_service(tmp_path)
+    server = FakeServer()
+    service.server = server
+    adapter = make_adapter(service)
+    adapter._server = server
+    session = add_session(server)
+    await session.start()
+
+    await adapter.send(session.chat_id, "notice")
+    await adapter.send(session.chat_id, "noticeanswer", metadata={"notify": True})
+
+    frames = session._writer.frames()
+    assert [frame["type"] for frame in frames] == ["start", "delta", "delta", "done"]
+    assert "".join(
+        frame["content"] for frame in frames if frame["type"] == "delta"
+    ) == "noticeanswer"
+
+
+async def test_slash_prompt_bare_send_finalizes(tmp_path):
+    service = make_service(tmp_path)
+    server = FakeServer()
+    service.server = server
+    adapter = make_adapter(service)
+    adapter._server = server
+    session = add_session(server)
+    session.slash_prompt = True
+    await session.start()
+
+    await adapter.send(session.chat_id, "command output")
+
+    frames = session._writer.frames()
+    assert [frame["type"] for frame in frames] == ["start", "delta", "done"]
 
 
 async def test_send_without_an_active_session_fails(tmp_path):

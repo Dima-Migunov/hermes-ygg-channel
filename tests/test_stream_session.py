@@ -113,9 +113,9 @@ async def test_turn_failure_ends_with_internal_error():
     assert frames[-1]["message"] == transport.ERR_INTERNAL
 
 
-async def test_turn_without_terminal_frame_gets_internal_error():
+async def test_turn_without_terminal_frame_gets_timeout():
     writer = FakeWriter()
-    session = make_session(writer)
+    session = make_session(writer, turn_timeout=0.05)
 
     async def quiet():
         return None
@@ -125,7 +125,7 @@ async def test_turn_without_terminal_frame_gets_internal_error():
 
     frames = writer.frames()
     assert [frame["type"] for frame in frames] == ["start", "error"]
-    assert frames[-1]["message"] == transport.ERR_INTERNAL
+    assert frames[-1]["message"] == transport.ERR_TIMEOUT
 
 
 async def test_cancelled_session_writes_nothing_more():
