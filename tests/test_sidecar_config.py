@@ -134,10 +134,21 @@ def test_snapshot_has_source_date_and_peer_uris():
     assert all(not peer.startswith("#") for peer in peers)
 
 
-def test_state_directory_must_be_private(binary, tmp_path):
+def test_group_readable_state_directory_is_tightened(binary, tmp_path):
     state = tmp_path / "state"
     state.mkdir()
-    os.chmod(state, 0o777)
+    os.chmod(state, 0o775)
+    config = ChannelConfig(state_dir=state)
+
+    sidecar_config.prepare(binary, config)
+
+    assert state.stat().st_mode & 0o777 == 0o700
+
+
+def test_foreign_owned_state_directory_is_refused(binary, tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    state.mkdir()
+    monkeypatch.setattr(os, "getuid", lambda: 0)
     config = ChannelConfig(state_dir=state)
 
     with pytest.raises(SidecarError):

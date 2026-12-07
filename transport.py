@@ -311,9 +311,19 @@ def require_safe_state_directory(path: Path) -> None:
         raise PermissionError(
             f"{path}: state directory is not owned by the current user"
         )
-    if info.st_mode & 0o022:
+    if info.st_mode & 0o077:
+        # The plugin installer can leave its directory group-readable under a
+        # permissive umask; the owner may tighten its own state directory.
+        try:
+            os.chmod(resolved, 0o700)
+            info = resolved.stat()
+        except OSError as exc:
+            raise PermissionError(
+                f"{path}: state directory must be private ({type(exc).__name__})"
+            ) from None
+    if info.st_mode & 0o077:
         raise PermissionError(
-            f"{path}: state directory must not be group- or world-writable"
+            f"{path}: state directory must not grant group or other permissions"
         )
 
 
