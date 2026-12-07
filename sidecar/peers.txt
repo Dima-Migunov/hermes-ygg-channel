@@ -1,0 +1,16 @@
+# Yggdrasil public peers snapshot.
+#
+# Source: https://github.com/yggdrasil-network/public-peers
+# Snapshot date: 2026-12-07
+#
+# One peer URI per line. These are only bootstrap peers: Yggdrasil has no
+# concept of bootstrap nodes, so pick nearby peers for good connectivity.
+tls://ygg.mkg20001.io:443
+tcp://ygg.mkg20001.io:80
+tls://51.15.204.214:54321
+tcp://51.15.204.214:12345
+tls://ygg.ace.ctrl-c.liu.se:9999?key=5636b3af4738c3998284c4805d91209cab38921159c66a6f359f3f692af1c908
+tcp://dc.txlyre.website:13372
+tls://london.sabretruth.org:18472
+tcp://vpn.itrus.su:7991
+tls://ygg-msk-1.averyan.ru:8362

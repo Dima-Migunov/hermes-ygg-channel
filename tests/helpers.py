@@ -1,0 +1,106 @@
+"""Shared client helpers for loopback protocol tests."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import socket
+from typing import Any, Optional
+
+from transport import encode_frame, read_frame
+
+HI = "hermes-ygg-hello/1"
+
+
+class FakeWriter:
+    def __init__(self) -> None:
+        self.data = bytearray()
+        self.closed = False
+
+    def write(self, payload: bytes) -> None:
+        self.data.extend(payload)
+
+    async def drain(self) -> None:
+        return None
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def wait_closed(self) -> None:
+        return None
+
+    def frames(self) -> list[dict]:
+        lines = bytes(self.data).splitlines()
+        return [json.loads(line) for line in lines if line]
+
+
+def free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def public_key_hex(private_key: Any) -> str:
+    return private_key.public_key().public_bytes_raw().hex()
+
+
+def hello_frame(private_key: Any, nonce: str) -> dict:
+    public_key = public_key_hex(private_key)
+    message = f"{HI} {nonce} {public_key}".encode("ascii")
+    return {
+        "type": "hello",
+        "protocol": 1,
+        "pubkey": public_key,
+        "nonce": nonce,
+        "sig": private_key.sign(message).hex(),
+    }
+
+
+async def write_frame(writer: Any, frame: dict) -> None:
+    writer.write(encode_frame(frame))
+    await writer.drain()
+
+
+async def read_json(reader: Any, timeout: float = 2.0) -> Optional[dict]:
+    raw = await asyncio.wait_for(read_frame(reader), timeout=timeout)
+    if raw is None:
+        return None
+    return json.loads(raw)
+
+
+async def open_client(port: int) -> tuple[Any, Any, str]:
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    challenge = await read_json(reader)
+    assert challenge is not None and challenge["type"] == "challenge"
+    return reader, writer, challenge["nonce"]
+
+
+async def authenticate(
+    reader: Any, writer: Any, private_key: Any, nonce: str
+) -> dict:
+    await write_frame(writer, hello_frame(private_key, nonce))
+    reply = await read_json(reader)
+    assert reply is not None
+    return reply
+
+
+async def read_until_terminal(reader: Any, timeout: float = 5.0) -> list[dict]:
+    frames: list[dict] = []
+    while True:
+        frame = await read_json(reader, timeout=timeout)
+        if frame is None:
+            return frames
+        frames.append(frame)
+        if frame.get("type") in {"done", "error"}:
+            return frames
+
+
+async def echo_handler(prompt: Any, session: Any, client_key: str) -> None:
+    del client_key
+    await session.append(f"echo: {prompt.text}")
+    await session.finish()
+
+
+async def fail_handler(prompt: Any, session: Any, client_key: str) -> None:
+    del prompt, client_key
+    await session.fail("internal_error")

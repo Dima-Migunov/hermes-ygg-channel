@@ -1,0 +1,69 @@
+name: ygg-channel
+label: Yggdrasil Channel
+kind: platform
+version: 0.1.0
+description: >
+  Direct Yggdrasil channel for Hermes Agent. The plugin provisions and
+  supervises a userspace yggstack node, exposes a loopback listener on the
+  node's Yggdrasil address, and authenticates clients by an allowlisted Ed25519
+  key. Clients exchange newline-delimited JSON frames over one TCP connection
+  per prompt; replies are streamed as plain text.
+author: ygg-channel contributors
+tags:
+  - platform
+  - yggdrasil
+  - p2p
+  - ipv6
+  - channel
+optional_env:
+  - name: HERMES_YGG_PORT
+    description: Public port on the node's Yggdrasil address.
+    prompt: Public Yggdrasil port (default 4242)
+    password: false
+  - name: HERMES_YGG_LOCAL_PORT
+    description: Loopback port of the plugin's channel listener.
+    prompt: Loopback listener port (default 4242)
+    password: false
+  - name: HERMES_YGG_PEERS
+    description: >
+      Comma- or whitespace-separated peer URIs that replace the bundled
+      public-peer snapshot.
+    prompt: Peer URIs (or empty for the bundled snapshot)
+    password: false
+  - name: HERMES_YGG_ALLOWLIST
+    description: >
+      Comma- or whitespace-separated client public keys, unioned with
+      allowlist.json. An empty allowlist denies every client.
+    prompt: Bootstrap client public keys (comma-separated, or empty)
+    password: false
+  - name: HERMES_YGG_BIN
+    description: >
+      Local yggstack executable; skips the verified release download.
+    prompt: Local yggstack binary path (or empty to use the release asset)
+    password: false
+  - name: HERMES_YGG_STATE_DIR
+    description: >
+      Directory for ygg.key, ygg.conf, allowlist.json, and the managed
+      yggstack binary.
+    prompt: State directory (or empty for the plugin directory)
+    password: false
+  - name: HERMES_YGG_MAX_CONNECTIONS
+    description: Concurrent TCP connections, including unauthenticated ones.
+    prompt: Maximum concurrent connections (default 64)
+    password: false
+  - name: HERMES_YGG_MAX_PROMPTS_PER_CLIENT
+    description: Prompts in flight per authenticated client key.
+    prompt: Maximum prompts in flight per client (default 2)
+    password: false
+  - name: HERMES_YGG_MAX_PROMPTS_PER_MINUTE
+    description: Prompts per authenticated client key in a sliding 60-second window.
+    prompt: Maximum prompts per client per minute (default 30)
+    password: false
+  - name: HERMES_YGG_MAX_RESPONSE_BYTES
+    description: Assistant bytes forwarded per turn before response_too_large.
+    prompt: Maximum response bytes per turn (default 4194304)
+    password: false
+  - name: HERMES_YGG_TURN_TIMEOUT
+    description: Seconds a turn may run before the exchange ends with timeout.
+    prompt: Turn timeout in seconds (default 600)
+    password: false

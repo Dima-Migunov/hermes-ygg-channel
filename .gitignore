@@ -1,0 +1,42 @@
+# Untracked by design: agent context and spec workspace
+/AGENTS.md
+/openspec/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+build/
+dist/
+*.egg-info/
+.venv/
+venv/
+env/
+.env
+
+# Yggdrasil runtime state (key, config, sidecar binary, logs)
+ygg.conf
+ygg.key
+node.key
+yggstack/
+*.log
+
+# Agent tooling
+.agents/
+.commandcode/
+.opencode/
+.codex/
+.claude/
+.cursor/
+.windsurf/
+.superpowers/
+
+# OS / editor cruft
+.DS_Store
+Thumbs.db

@@ -1,0 +1,248 @@
+# Yggdrasil Channel
+
+A Hermes Agent `kind: platform` plugin that exposes the agent directly on the
+public [Yggdrasil](https://yggdrasil-network.github.io/) network. The plugin
+provisions and supervises its own userspace `yggstack` node, so an operator
+installs the plugin with the standard Hermes plugin flow and does nothing else:
+no system daemon, TUN device, root access, firewall change, or manual peer
+setup.
+
+Yggdrasil encrypts every packet end to end between nodes. Clients authenticate
+with a signed challenge, so the channel does not use TLS on top of the mesh.
+
+## Installation
+
+```bash
+hermes plugins install ygg-channel
+hermes plugins enable ygg-channel
+```
+
+Restart the gateway from a normal shell outside it (or let the host do it) and
+check `/ygg_info`. The plugin downloads the pinned `yggstack` binary for the host
+platform, verifies its SHA-256 digest, creates a persistent identity, and starts
+the sidecar. See [after-install.md](after-install.md).
+
+## Settings
+
+Every setting is an optional environment variable declared in `plugin.yaml`.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `HERMES_YGG_PORT` | `4242` | Public port on the node's Yggdrasil address. |
+| `HERMES_YGG_LOCAL_PORT` | `4242` | Loopback port of the plugin listener. |
+| `HERMES_YGG_PEERS` | bundled snapshot | Peer URIs that replace the bundled snapshot. |
+| `HERMES_YGG_ALLOWLIST` | empty | Bootstrap client public keys. |
+| `HERMES_YGG_BIN` | unset | Local `yggstack` executable; skips the download. |
+| `HERMES_YGG_STATE_DIR` | plugin directory | `ygg.key`, `ygg.conf`, `allowlist.json`, `yggstack/`. |
+| `HERMES_YGG_MAX_CONNECTIONS` | `64` | Concurrent TCP connections, including unauthenticated ones. |
+| `HERMES_YGG_MAX_PROMPTS_PER_CLIENT` | `2` | Prompts in flight per client key. |
+| `HERMES_YGG_MAX_PROMPTS_PER_MINUTE` | `30` | Prompts per client key in a sliding 60-second window. |
+| `HERMES_YGG_MAX_RESPONSE_BYTES` | `4194304` | Assistant bytes forwarded per turn. |
+| `HERMES_YGG_TURN_TIMEOUT` | `600` | Seconds a turn may run before `timeout`. |
+
+An invalid value stops startup with a diagnostic that names the setting and
+never echoes the value.
+
+## Sidecar and state
+
+The plugin runs the pinned `yggstack` release `1.0.7` from its own GitHub
+release assets. The download is verified against the pinned SHA-256 digest
+before it is stored or executed; a mismatch leaves the platform `unavailable`
+and the binary is never run. `HERMES_YGG_BIN` points at a local executable for
+air-gapped hosts and skips the download entirely.
+
+The sidecar runs as an unprivileged child process:
+
+```bash
+yggstack -useconffile <state>/ygg.conf -remote-tcp <public>:127.0.0.1:<local>
+```
+
+`ygg.conf` is composed on every start from `yggstack -genconf -json` with the
+persisted `ygg.key` and the effective peer list. `-autoconf` is never used,
+because it silently generates a new identity on every start. The key file is
+private (`0600`) and never overwritten; an empty, unreadable, or malformed key
+stops the sidecar and names the path.
+
+The peer list comes from `HERMES_YGG_PEERS` when set; otherwise from the bundled
+snapshot of [`yggdrasil-network/public-peers`](https://github.com/yggdrasil-network/public-peers).
+The snapshot is a bootstrap aid only: Yggdrasil has no bootstrap nodes, and a
+nearby peer gives better connectivity.
+
+## Dialing the node
+
+`/ygg_info` prints the node's Yggdrasil address and a dial ticket:
+
+```
+ygg://[200:1234:5678:9abc::1]:4242?key=<64-hex-public-key>
+```
+
+The ticket is stable while the key is stable. A client resolves the address on
+the Yggdrasil network, connects to the public port, and uses `key` to verify the
+node's identity out of band.
+
+## Operator commands
+
+| Command | Behavior |
+| --- | --- |
+| `/ygg_info` | Status, address, public port, ticket, peer count, allowlist count. |
+| `/ygg_allow <public-key>` | Authorize one 64-character hexadecimal Ed25519 public key. |
+| `/ygg_revoke <public-key>` | Remove a key; its next hello is rejected. |
+
+The allowlist is the union of `allowlist.json` in the state directory and
+`HERMES_YGG_ALLOWLIST`. Keys are normalized to lowercase. Invalid entries are
+ignored and authorize nobody. An empty allowlist denies every client. The file
+is re-read when its identity metadata changes, so manual edits apply without a
+restart. Mutation commands refuse a file that is a symlink, not owned by the
+current user, or group- or world-writable.
+
+## Wire protocol (protocol 1)
+
+Each exchange uses one TCP connection. Frames are UTF-8 JSON objects, one per
+line, encoded compactly and terminated by a single `\n`. A line longer than
+64 KiB fails the exchange with `prompt_too_large`. Unknown JSON fields are
+ignored.
+
+The server speaks first with a fresh 32-byte nonce:
+
+```json
+{"type":"challenge","protocol":1,"nonce":"<64 hex chars>"}
+```
+
+The client answers with its first frame:
+
+```json
+{"type":"hello","protocol":1,"pubkey":"<64 hex>","nonce":"<same nonce>","sig":"<128 hex>","features":[]}
+```
+
+`sig` is the client's Ed25519 signature over the ASCII bytes of
+`hermes-ygg-hello/1 <nonce> <pubkey>`, with both values exactly as sent. The
+server verifies the frame shape, then the protocol version, then the nonce and
+signature, then the allowlist. A rejected hello closes the connection without
+reading a prompt and without creating a Hermes event.
+
+Signing a hello:
+
+<!-- The test suite executes this block. Keep it self-contained. -->
+```python
+# ygg-client-example
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+
+def sign_hello(private_key: Ed25519PrivateKey, nonce: str) -> dict:
+    public_key = private_key.public_key().public_bytes_raw().hex()
+    message = f"hermes-ygg-hello/1 {nonce} {public_key}".encode("ascii")
+    return {
+        "type": "hello",
+        "protocol": 1,
+        "pubkey": public_key,
+        "nonce": nonce,
+        "sig": private_key.sign(message).hex(),
+        "features": [],
+    }
+# ygg-client-example-end
+```
+
+An accepted hello is answered on the same connection:
+
+```json
+{"type":"hello","protocol":1,"features":[]}
+```
+
+The client then sends exactly one prompt:
+
+```json
+{"type":"prompt","session_id":"default","text":"hello"}
+```
+
+`text` must be a non-empty string. `session_id` is optional; absent, `null`,
+blank, or whitespace-only values become `default`. Any other value must match
+`^(?!.*\.\.)[A-Za-z0-9_.-]{1,128}$`. Additional frames after the prompt are
+ignored.
+
+The server replies with exactly one `start`, zero or more `delta` frames, and
+exactly one terminal frame:
+
+```json
+{"type":"start","session_id":"default"}
+{"type":"delta","content":"Hello"}
+{"type":"delta","content":" there"}
+{"type":"done"}
+```
+
+Delta content is append-only and never repeats text already sent. Each delta
+carries at most 16 KiB of UTF-8 content split on character boundaries. The
+terminal frame is either `done` or `error`; no frame follows it and the server
+closes the connection.
+
+```json
+{"type":"error","message":"timeout"}
+```
+
+Error values are stable: `invalid_prompt`, `protocol_unsupported`,
+`prompt_too_large`, `unauthorized`, `rate_limited`, `too_many_connections`,
+`session_busy`, `response_too_large`, `timeout`, and `internal_error`. Error
+frames carry no paths, stack traces, or secrets.
+
+## Sessions and limits
+
+The pair of authenticated client public key and session id identifies one
+conversation; reconnecting with the same pair continues it. Only one prompt per
+pair may be in flight; a second prompt for the same pair receives
+`session_busy` and the first stream continues. Different pairs run
+independently.
+
+| Limit | Default |
+| --- | --- |
+| Request deadline (hello plus prompt) | 30 seconds |
+| Concurrent connections, including unauthenticated | `HERMES_YGG_MAX_CONNECTIONS` (64) |
+| Prompts in flight per client key | `HERMES_YGG_MAX_PROMPTS_PER_CLIENT` (2) |
+| Prompts per client key in a sliding 60-second window | `HERMES_YGG_MAX_PROMPTS_PER_MINUTE` (30) |
+| Assistant bytes per turn | `HERMES_YGG_MAX_RESPONSE_BYTES` (4 MiB) |
+| Turn duration | `HERMES_YGG_TURN_TIMEOUT` (600 seconds) |
+
+Rejected hellos consume no prompt quota. When the client disconnects, the
+session is cancelled and later output for that turn is dropped. A turn that
+exceeds its byte budget ends with a single `response_too_large` terminal error.
+
+## Security model
+
+- The public Yggdrasil network is untrusted; any node can reach the public port.
+- The authorization boundary is the signed hello plus the allowlist of client
+  Ed25519 public keys, checked before the prompt is read. It fails closed.
+- Yggdrasil already encrypts traffic between nodes end to end; protocol 1 adds
+  no TLS layer.
+- The listener binds to `127.0.0.1` only. `yggstack -remote-tcp` exposes it on
+  the node's Yggdrasil address; ordinary host interfaces expose nothing.
+- State and key files are private (`0700`/`0600`), written atomically, and
+  validated fail-closed. Logs never include private keys, prompt text, or
+  response text.
+- There are no unsolicited messages: a reply is delivered only into the
+  connection that asked for it.
+
+## Minimal client walkthrough
+
+1. Read the ticket from `/ygg_info`; the node address is the bracketed IPv6
+   address and the port follows it.
+2. Connect over TCP to `[address]:port`.
+3. Read the `challenge` frame.
+4. Build the hello with the signing example above and send it as one line.
+5. Read the server `hello`; a `error` frame means the key is not allowlisted or
+   the signature did not verify.
+6. Send one prompt line.
+7. Read `start`, then every `delta` until `done` or `error`; concatenate delta
+   content in order.
+8. Keep `session_id` to continue the conversation on a later connection.
+
+A complete client must also verify the `key` in the ticket against the node's
+public key when that matters to the application.
+
+## Development
+
+```bash
+python3 -m pytest -q
+python3 -m compileall -q .
+openspec validate --all
+```
+
+`transport.py` and `sidecar/` never import Hermes. `gateway_adapter.py` holds
+all Hermes integration and imports the gateway only inside `register`.

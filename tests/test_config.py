@@ -1,0 +1,93 @@
+"""Operator configuration loading and validation tests."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+import transport
+from sidecar.config import prepare
+from sidecar.errors import SidecarError, SidecarUnavailable
+from sidecar.install import ensure_binary
+
+
+def test_defaults_are_the_documented_values(clean_env):
+    config = transport.load_config()
+
+    assert config.public_port == 4242
+    assert config.local_port == 4242
+    assert config.peers == ()
+    assert config.bin_path is None
+    assert config.max_connections == 64
+    assert config.max_prompts_per_client == 2
+    assert config.max_prompts_per_minute == 30
+    assert config.max_response_bytes == 4194304
+    assert config.turn_timeout == 600.0
+    assert config.state_dir == Path(transport.__file__).resolve().parent
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("HERMES_YGG_PORT", "0"),
+        ("HERMES_YGG_LOCAL_PORT", "70000"),
+        ("HERMES_YGG_PEERS", "not-a-peer"),
+        ("HERMES_YGG_MAX_CONNECTIONS", "0"),
+        ("HERMES_YGG_MAX_PROMPTS_PER_CLIENT", "0"),
+        ("HERMES_YGG_MAX_PROMPTS_PER_MINUTE", "0"),
+        ("HERMES_YGG_MAX_RESPONSE_BYTES", "0"),
+        ("HERMES_YGG_TURN_TIMEOUT", "0"),
+    ],
+)
+def test_invalid_configured_values_fail_startup_with_the_setting_name(
+    name, value
+):
+    with pytest.raises(transport.ConfigError) as excinfo:
+        transport.load_config({name: value})
+
+    message = str(excinfo.value)
+    assert name in message
+    if name != "HERMES_YGG_TURN_TIMEOUT":
+        assert value not in message.replace(name, "")
+
+
+def test_invalid_allowlist_entries_are_skipped_not_fatal(tmp_path):
+    config = transport.load_config(
+        {"HERMES_YGG_ALLOWLIST": "not-a-key " + "ab" * 32}
+    )
+    allowlist = transport.Allowlist(
+        tmp_path / "allowlist.json",
+        env_reader=lambda: "not-a-key " + "ab" * 32,
+    )
+
+    assert config.allowlist_path.name == "allowlist.json"
+    assert allowlist.entries() == frozenset({"ab" * 32})
+
+
+def test_missing_binary_fails_at_startup_with_the_setting_name(tmp_path):
+    config = transport.load_config(
+        {
+            "HERMES_YGG_BIN": str(tmp_path / "missing"),
+            "HERMES_YGG_STATE_DIR": str(tmp_path),
+        }
+    )
+
+    with pytest.raises(SidecarUnavailable) as excinfo:
+        ensure_binary(config)
+
+    assert "HERMES_YGG_BIN" in str(excinfo.value)
+
+
+def test_unusable_state_directory_fails_at_startup(tmp_path, monkeypatch):
+    state_file = tmp_path / "state-file"
+    state_file.write_text("not a directory")
+    config = transport.load_config({"HERMES_YGG_STATE_DIR": str(state_file)})
+    stub = tmp_path / "yggstack"
+    stub.write_text("#!/bin/sh\nexit 0\n")
+    stub.chmod(0o700)
+
+    with pytest.raises(SidecarError) as excinfo:
+        prepare(stub, config)
+
+    assert str(state_file) in str(excinfo.value)
