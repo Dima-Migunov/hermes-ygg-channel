@@ -20,10 +20,12 @@ venv/
 env/
 .env
 
-# Yggdrasil runtime state (key, config, sidecar binary, logs)
+# Yggdrasil runtime state (key, config, allowlist, sidecar binary, logs)
 ygg.conf
 ygg.key
 node.key
+allowlist.json
+.allowlist.*.tmp
 yggstack/
 *.log
 
