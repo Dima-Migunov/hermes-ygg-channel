@@ -9,6 +9,9 @@ one :class:`StreamSession` per exchange. Hermes imports live only in
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
+import inspect
 import json
 import logging
 import os
@@ -17,8 +20,10 @@ import secrets
 import stat
 import tempfile
 import time
+import unicodedata
 from collections import deque
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Iterable, Optional
 
@@ -28,7 +33,18 @@ PROTOCOL = 1
 DEFAULT_SESSION_ID = "default"
 
 MAX_FRAME_BYTES = 64 * 1024
+MAX_TOOL_FRAME_BYTES = 16 * 1024
+MAX_UI_FRAME_BYTES = 256 * 1024
+MAX_METADATA_BYTES = 4096
 MAX_DELTA_BYTES = 16 * 1024
+UI_TOOL_MODES = frozenset({"present", "prompt_user", "render_spec"})
+UI_RESPONSE_TYPES = frozenset({"answer", "spec_validation"})
+UI_RESPONSE_FOR_MODE = {
+    "prompt_user": "answer",
+    "render_spec": "spec_validation",
+}
+UI_PENDING_MAX_PER_STREAM = 8
+UI_PENDING_TIMEOUT = 300.0
 REQUEST_TIMEOUT = 30.0
 PROMPT_RATE_WINDOW = 60.0
 ALLOWLIST_MAX_BYTES = 1024 * 1024
@@ -53,6 +69,38 @@ ERR_SESSION_BUSY = "session_busy"
 ERR_RESPONSE_TOO_LARGE = "response_too_large"
 ERR_TIMEOUT = "timeout"
 ERR_INTERNAL = "internal_error"
+ERR_COMMAND_CATALOG_UNAVAILABLE = "command_catalog_unavailable"
+ERR_INVALID_ATTACHMENT = "invalid_attachment"
+ERR_ATTACHMENT_TOO_LARGE = "attachment_too_large"
+ERR_ATTACHMENT_REJECTED = "attachment_rejected"
+ERR_FILE_UNAVAILABLE = "file_unavailable"
+ERR_SESSION_DELETE_UNAVAILABLE = "session_delete_unavailable"
+
+MAX_FILE_OFFER_BYTES = 256 * 1024 * 1024 * 1024
+MAX_FILE_REF_BYTES = 64 * 1024
+FILE_REF_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+FILE_REF_NAME_MAX = 255
+FILE_REF_MIME_MAX = 255
+FILE_DATA_CHUNK_BYTES = 36 * 1024
+
+MAX_ATTACHMENTS = 10
+MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
+MAX_ATTACHMENT_TOTAL_BYTES = 25 * 1024 * 1024
+MAX_ATTACHMENT_NAME = 255
+MAX_ATTACHMENT_MIME = 255
+ATTACHMENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+ATTACHMENT_UPLOAD_TIMEOUT = 120.0
+ATTACHMENT_IDLE_TIMEOUT = 30.0
+PROMPT_READ_CHUNK = 4096
+
+MAX_COMMANDS = 200
+MAX_COMMAND_NAME = 64
+MAX_COMMAND_DESCRIPTION = 300
+MAX_COMMAND_CATEGORY = 64
+MAX_COMMAND_ARGS_HINT = 512
+MAX_COMMAND_ALIASES = 16
+MAX_COMMAND_SUBCOMMANDS = 64
+COMMAND_ARGUMENT_MODES = frozenset({"options", "text", "mixed"})
 
 MAX_MODEL_PROVIDERS = 100
 MAX_MODELS_PER_PROVIDER = 500
@@ -76,6 +124,12 @@ ERROR_VALUES = frozenset(
         ERR_RESPONSE_TOO_LARGE,
         ERR_TIMEOUT,
         ERR_INTERNAL,
+        ERR_COMMAND_CATALOG_UNAVAILABLE,
+        ERR_INVALID_ATTACHMENT,
+        ERR_ATTACHMENT_TOO_LARGE,
+        ERR_ATTACHMENT_REJECTED,
+        ERR_FILE_UNAVAILABLE,
+        ERR_SESSION_DELETE_UNAVAILABLE,
     }
 )
 
@@ -84,6 +138,16 @@ SESSION_ID_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9_.-]{1,128}$")
 PRIVATE_KEY_RE = re.compile(r"^[0-9a-fA-F]{128}$")
 PEER_SCHEMES = frozenset({"tcp", "tls", "quic", "ws", "wss", "socks"})
 SIGNED_HELLO_PREFIX = "hermes-ygg-hello/1"
+SERVER_FEATURES = (
+    "models",
+    "commands",
+    "attachments",
+    "generative-ui",
+    "ui-control",
+    "session-delete",
+    "file-transfer",
+)
+MAX_CLIENT_FEATURES = 64
 
 
 class TransportError(Exception):
@@ -117,6 +181,7 @@ class ChannelConfig:
     local_port: int = DEFAULT_LOCAL_PORT
     peers: tuple[str, ...] = ()
     bin_path: Optional[Path] = None
+    files_dir: Optional[Path] = None
     max_connections: int = DEFAULT_MAX_CONNECTIONS
     max_prompts_per_client: int = DEFAULT_MAX_PROMPTS_PER_CLIENT
     max_prompts_per_minute: int = DEFAULT_MAX_PROMPTS_PER_MINUTE
@@ -206,6 +271,7 @@ def load_config(env: Optional[Any] = None) -> ChannelConfig:
         Path(state_raw).expanduser() if state_raw else default_state_dir(env)
     )
     bin_raw = env.get("HERMES_YGG_BIN")
+    files_raw = env.get("HERMES_YGG_FILES_DIR")
     return ChannelConfig(
         state_dir=state_dir,
         public_port=_env_int(
@@ -216,6 +282,11 @@ def load_config(env: Optional[Any] = None) -> ChannelConfig:
         ),
         peers=parse_peers(env.get("HERMES_YGG_PEERS", "")),
         bin_path=Path(bin_raw).expanduser() if bin_raw and bin_raw.strip() else None,
+        files_dir=(
+            Path(files_raw).expanduser()
+            if files_raw and files_raw.strip()
+            else None
+        ),
         max_connections=_env_int(
             env, "HERMES_YGG_MAX_CONNECTIONS", DEFAULT_MAX_CONNECTIONS, minimum=1
         ),
@@ -726,13 +797,318 @@ def delta_frame(content: str) -> dict:
     return {"type": "delta", "content": content}
 
 
-def done_frame() -> dict:
-    return {"type": "done"}
+def _build_tool_frame(
+    tool_id: str,
+    name: str,
+    arguments: dict,
+    *,
+    truncated: bool = False,
+    mode: Optional[str] = None,
+    title: Optional[str] = None,
+    display: Optional[str] = None,
+    request_id: Optional[str] = None,
+) -> Optional[tuple[dict, bytes]]:
+    """Build one bounded ``tool`` frame and its encoded bytes, or None."""
+    if not isinstance(name, str) or not name:
+        return None
+    if not isinstance(arguments, dict):
+        return None
+    frame: dict = {"type": "tool"}
+    if isinstance(tool_id, str) and tool_id:
+        frame["id"] = tool_id
+    frame["name"] = name
+    frame["arguments"] = arguments
+    is_ui = mode in UI_TOOL_MODES
+    if is_ui:
+        frame["mode"] = mode
+    if isinstance(title, str) and title:
+        frame["title"] = title
+    if display in ("inline", "standalone"):
+        frame["display"] = display
+    if isinstance(request_id, str) and request_id:
+        frame["request_id"] = request_id
+    if truncated:
+        frame["truncated"] = True
+    try:
+        encoded = encode_frame(frame)
+    except (TypeError, ValueError):
+        return None
+    if len(encoded) > (MAX_UI_FRAME_BYTES if is_ui else MAX_TOOL_FRAME_BYTES):
+        return None
+    return frame, encoded
+
+
+def tool_frame(
+    tool_id: str,
+    name: str,
+    arguments: dict,
+    *,
+    truncated: bool = False,
+) -> Optional[dict]:
+    """One bounded ordinary ``tool`` frame, or None when it cannot be sent."""
+    built = _build_tool_frame(tool_id, name, arguments, truncated=truncated)
+    return None if built is None else built[0]
+
+
+def ui_tool_frame(
+    tool_id: str,
+    name: str,
+    arguments: dict,
+    *,
+    mode: str,
+    request_id: str,
+    title: Optional[str] = None,
+    display: Optional[str] = None,
+    truncated: bool = False,
+) -> Optional[dict]:
+    """One bounded UI ``tool`` frame (256 KiB), or None."""
+    if mode not in UI_TOOL_MODES:
+        return None
+    built = _build_tool_frame(
+        tool_id,
+        name,
+        arguments,
+        truncated=truncated,
+        mode=mode,
+        title=title,
+        display=display,
+        request_id=request_id,
+    )
+    return None if built is None else built[0]
+
+
+def tool_wait_frame(request_id: str, tool_call_id: str, mode: str) -> dict:
+    return {
+        "type": "tool_wait",
+        "request_id": request_id,
+        "tool_call_id": tool_call_id,
+        "mode": mode,
+    }
+
+
+def tool_result_frame(request_id: str, tool_call_id: str, mode: str) -> dict:
+    return {
+        "type": "tool_result",
+        "request_id": request_id,
+        "tool_call_id": tool_call_id,
+        "mode": mode,
+    }
+
+
+def _valid_file_name(name: Any) -> bool:
+    if not isinstance(name, str) or not name:
+        return False
+    if len(name) > FILE_REF_NAME_MAX or name in (".", ".."):
+        return False
+    if "/" in name or "\\" in name or "\x00" in name:
+        return False
+    return not any(ord(char) < 32 or ord(char) == 127 for char in name)
+
+
+def validate_file_ref(frame: Any) -> bool:
+    """Validate a ``file_ref`` frame against the protocol field table."""
+    if not isinstance(frame, dict) or frame.get("type") != "file_ref":
+        return False
+    frame_id = frame.get("id")
+    if not isinstance(frame_id, str) or not FILE_REF_ID_RE.match(frame_id):
+        return False
+    if not _valid_file_name(frame.get("name")):
+        return False
+    mime = frame.get("mime")
+    if (
+        not isinstance(mime, str)
+        or not mime
+        or len(mime) > FILE_REF_MIME_MAX
+        or any(ord(char) < 32 or ord(char) == 127 for char in mime)
+    ):
+        return False
+    size = frame.get("size")
+    if type(size) is not int or not 0 < size <= MAX_FILE_OFFER_BYTES:
+        return False
+    digest = frame.get("sha256")
+    if digest is not None and (
+        not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
+    ):
+        return False
+    try:
+        return len(encode_frame(frame)) <= MAX_FILE_REF_BYTES
+    except (TypeError, ValueError):
+        return False
+
+
+def file_ref_frame(
+    frame_id: str, name: str, mime: str, size: int, sha256: Optional[str] = None
+) -> Optional[dict]:
+    """One bounded ``file_ref`` frame, or None when it cannot be sent safely."""
+    frame: dict = {
+        "type": "file_ref",
+        "id": frame_id,
+        "name": name,
+        "mime": mime,
+        "size": size,
+    }
+    if sha256 is not None:
+        frame["sha256"] = sha256
+    return frame if validate_file_ref(frame) else None
+
+
+def parse_file_get(raw: bytes) -> Optional[tuple[str, int]]:
+    """Return ``(file_id, offset)`` for a ``file_get`` frame, else None."""
+    frame = decode_frame(raw)
+    if frame.get("type") != "file_get":
+        return None
+    file_id = frame.get("file_id")
+    offset = frame.get("offset")
+    if not isinstance(file_id, str) or not FILE_REF_ID_RE.match(file_id):
+        raise PromptError(ERR_INVALID_PROMPT)
+    if type(offset) is not int or offset < 0:
+        raise PromptError(ERR_INVALID_PROMPT)
+    return file_id, offset
+
+
+def parse_ui_response(raw: bytes) -> Optional[dict]:
+    """Parse one client ``ui_response`` control frame; None when malformed."""
+    if len(raw) > MAX_UI_FRAME_BYTES:
+        return None
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None
+    if not isinstance(payload, dict) or payload.get("type") != "ui_response":
+        return None
+    request_id = payload.get("request_id")
+    tool_call_id = payload.get("tool_call_id")
+    response_type = payload.get("response_type")
+    body = payload.get("payload")
+    if not isinstance(request_id, str) or not request_id:
+        return None
+    if not isinstance(tool_call_id, str) or not tool_call_id:
+        return None
+    if response_type not in UI_RESPONSE_TYPES:
+        return None
+    if not isinstance(body, dict):
+        return None
+    return {
+        "type": "ui_response",
+        "request_id": request_id,
+        "tool_call_id": tool_call_id,
+        "response_type": response_type,
+        "payload": body,
+    }
+
+
+def clean_metadata(metadata: Any) -> Optional[dict]:
+    """Validate the recognized ``done`` metadata fields and bound their size."""
+    if not isinstance(metadata, dict):
+        return None
+    if type(metadata.get("schema")) is not int:
+        return None
+    generated_at = metadata.get("generated_at")
+    if not isinstance(generated_at, str) or not generated_at.endswith("Z"):
+        return None
+    try:
+        datetime.fromisoformat(generated_at[:-1] + "+00:00")
+    except ValueError:
+        return None
+    latency_ms = metadata.get("latency_ms")
+    if type(latency_ms) is not int or latency_ms < 0:
+        return None
+    try:
+        encoded = json.dumps(
+            metadata, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+        ).encode("utf-8")
+    except (TypeError, ValueError):
+        return None
+    if len(encoded) > MAX_METADATA_BYTES:
+        return None
+    return metadata
+
+
+def done_frame(metadata: Optional[dict] = None) -> dict:
+    cleaned = clean_metadata(metadata) if metadata is not None else None
+    if cleaned is None:
+        return {"type": "done"}
+    return {"type": "done", "metadata": cleaned}
 
 
 def models_frame(catalog: dict) -> Optional[dict]:
     """Bounded `models` frame, or None when the catalog cannot fit a frame."""
     return clean_model_catalog(catalog)
+
+
+def clean_command_entry(entry: Any) -> Optional[dict]:
+    """One bounded catalog entry, or None when a field is malformed."""
+    if not isinstance(entry, dict):
+        return None
+    name = entry.get("name")
+    if not isinstance(name, str) or not name or len(name) > MAX_COMMAND_NAME:
+        return None
+    description = entry.get("description", "")
+    category = entry.get("category", "")
+    args_hint = entry.get("args_hint", "")
+    if not isinstance(description, str) or len(description) > MAX_COMMAND_DESCRIPTION:
+        return None
+    if not isinstance(category, str) or len(category) > MAX_COMMAND_CATEGORY:
+        return None
+    if not isinstance(args_hint, str) or len(args_hint) > MAX_COMMAND_ARGS_HINT:
+        return None
+    argument_mode = entry.get("argument_mode")
+    if argument_mode is not None and argument_mode not in COMMAND_ARGUMENT_MODES:
+        return None
+    cleaned: dict = {
+        "name": name,
+        "description": description,
+        "category": category,
+        "argument_mode": argument_mode,
+    }
+    if args_hint:
+        cleaned["args_hint"] = args_hint
+    for field, limit in (
+        ("aliases", MAX_COMMAND_ALIASES),
+        ("subcommands", MAX_COMMAND_SUBCOMMANDS),
+    ):
+        value = entry.get(field)
+        if not isinstance(value, (list, tuple)):
+            continue
+        names = [
+            item
+            for item in value[:limit]
+            if isinstance(item, str) and 0 < len(item) <= MAX_COMMAND_NAME
+        ]
+        if names:
+            cleaned[field] = names
+    return cleaned
+
+
+def clean_command_catalog(entries: Any) -> list[dict]:
+    """Bounded, valid catalog in registry order; invalid entries are omitted."""
+    if not isinstance(entries, (list, tuple)):
+        return []
+    catalog: list[dict] = []
+    for entry in entries:
+        if len(catalog) >= MAX_COMMANDS:
+            break
+        cleaned = clean_command_entry(entry)
+        if cleaned is not None:
+            catalog.append(cleaned)
+    return catalog
+
+
+def commands_frame(entries: Any) -> Optional[dict]:
+    """Bounded `commands` frame, trimmed from the tail until it fits."""
+    if not isinstance(entries, (list, tuple)):
+        return None
+    frame = {"type": "commands", "commands": clean_command_catalog(entries)}
+    while True:
+        try:
+            encoded = encode_frame(frame)
+        except (TypeError, ValueError):
+            return None
+        if len(encoded) <= MAX_FRAME_BYTES:
+            return frame
+        if not frame["commands"]:
+            return None
+        frame["commands"].pop()
 
 
 def error_frame(message: str) -> dict:
@@ -803,13 +1179,44 @@ def parse_hello(raw: bytes, nonce: str, allowlist: Allowlist) -> str:
     return normalized
 
 
+def parse_client_features(raw: bytes) -> tuple[str, ...]:
+    """Features a client advertises in its hello; unknown/malformed ignored."""
+    try:
+        frame = decode_frame(raw)
+    except PromptError:
+        return ()
+    value = frame.get("features")
+    if not isinstance(value, list):
+        return ()
+    return tuple(
+        entry
+        for entry in value[:MAX_CLIENT_FEATURES]
+        if isinstance(entry, str) and entry in SERVER_FEATURES
+    )
+
+
 # --- Prompt ------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Attachment:
+    id: str
+    name: str
+    mime: str
+    size: int
+
+
+@dataclass(frozen=True)
+class AttachmentData:
+    metadata: Attachment
+    data: bytes
 
 
 @dataclass(frozen=True)
 class Prompt:
     session_id: str
     text: str
+    attachments: tuple[Attachment, ...] = ()
 
 
 def _parse_session_id(payload: dict) -> str:
@@ -836,15 +1243,245 @@ def parse_models_request(raw: bytes) -> Optional[str]:
     return _parse_session_id(frame)
 
 
+def parse_commands_request(raw: bytes) -> Optional[str]:
+    """Session id for a `commands` request, or None when not one."""
+    if len(raw) > MAX_FRAME_BYTES:
+        raise PromptError(
+            ERR_PROMPT_TOO_LARGE, "commands request exceeds the size limit"
+        )
+    frame = decode_frame(raw)
+    if frame.get("type") != "commands":
+        return None
+    return _parse_session_id(frame)
+
+
+def parse_delete_request(raw: bytes) -> Optional[str]:
+    """Session id for a ``delete_session`` request, or None when not one."""
+    frame = decode_frame(raw)
+    if frame.get("type") != "delete_session":
+        return None
+    session_id = frame.get("session_id")
+    if not isinstance(session_id, str) or not SESSION_ID_RE.match(session_id):
+        raise PromptError(ERR_INVALID_PROMPT)
+    return session_id
+
+
 def parse_prompt(raw: bytes) -> Prompt:
     frame = decode_frame(raw)
     if frame.get("type") != "prompt":
         raise PromptError(ERR_INVALID_PROMPT)
+    attachments = (
+        _parse_attachments(frame["attachments"])
+        if "attachments" in frame
+        else ()
+    )
     text = frame.get("text")
-    if not isinstance(text, str) or not text:
+    if not isinstance(text, str) or (text == "" and not attachments):
         raise PromptError(ERR_INVALID_PROMPT)
     session_id = _parse_session_id(frame)
-    return Prompt(session_id=session_id, text=text)
+    return Prompt(session_id=session_id, text=text, attachments=attachments)
+
+
+def _contains_control_characters(value: str) -> bool:
+    return any(unicodedata.category(char) in {"Cc", "Cs"} for char in value)
+
+
+def _parse_attachments(value: Any) -> tuple[Attachment, ...]:
+    if not isinstance(value, list) or not value:
+        raise PromptError(
+            ERR_INVALID_ATTACHMENT, "attachments must be a non-empty array"
+        )
+    if len(value) > MAX_ATTACHMENTS:
+        raise PromptError(
+            ERR_ATTACHMENT_TOO_LARGE, "too many attachments declared"
+        )
+    attachments: list[Attachment] = []
+    seen_ids: set[str] = set()
+    total_size = 0
+    for item in value:
+        if not isinstance(item, dict):
+            raise PromptError(
+                ERR_INVALID_ATTACHMENT, "attachment metadata must be an object"
+            )
+        attachment_id = item.get("id")
+        name = item.get("name")
+        mime = item.get("mime")
+        size = item.get("size")
+        if not isinstance(attachment_id, str) or not ATTACHMENT_ID_RE.fullmatch(
+            attachment_id
+        ):
+            raise PromptError(ERR_INVALID_ATTACHMENT, "invalid attachment id")
+        if attachment_id in seen_ids:
+            raise PromptError(ERR_INVALID_ATTACHMENT, "duplicate attachment id")
+        if (
+            not isinstance(name, str)
+            or not 1 <= len(name) <= MAX_ATTACHMENT_NAME
+            or name in {".", ".."}
+            or "/" in name
+            or "\\" in name
+            or _contains_control_characters(name)
+        ):
+            raise PromptError(ERR_INVALID_ATTACHMENT, "invalid attachment name")
+        if (
+            not isinstance(mime, str)
+            or not 1 <= len(mime) <= MAX_ATTACHMENT_MIME
+            or _contains_control_characters(mime)
+        ):
+            raise PromptError(ERR_INVALID_ATTACHMENT, "invalid attachment MIME type")
+        if type(size) is not int or size <= 0:
+            raise PromptError(ERR_INVALID_ATTACHMENT, "invalid attachment size")
+        if size > MAX_ATTACHMENT_BYTES:
+            raise PromptError(
+                ERR_ATTACHMENT_TOO_LARGE,
+                "attachment exceeds the per-file size limit",
+            )
+        total_size += size
+        if total_size > MAX_ATTACHMENT_TOTAL_BYTES:
+            raise PromptError(
+                ERR_ATTACHMENT_TOO_LARGE,
+                "attachments exceed the total size limit",
+            )
+        seen_ids.add(attachment_id)
+        attachments.append(
+            Attachment(id=attachment_id, name=name, mime=mime, size=size)
+        )
+    return tuple(attachments)
+
+
+class LineReader:
+    """Read bounded lines without discarding bytes after the first newline."""
+
+    def __init__(self, recv: Any) -> None:
+        self._recv = recv
+        self._buffer = bytearray()
+
+    def peek_buffered_line(self) -> Optional[bytes]:
+        newline = self._buffer.find(b"\n")
+        if newline < 0:
+            return None
+        return bytes(self._buffer[:newline])
+
+    async def read_line(
+        self,
+        *,
+        limit: int = MAX_FRAME_BYTES,
+        timeout: float = REQUEST_TIMEOUT,
+        empty_error: str = ERR_INVALID_PROMPT,
+        require_newline: bool = False,
+    ) -> bytes:
+        async def _read() -> bytes:
+            while True:
+                newline = self._buffer.find(b"\n")
+                if newline >= 0:
+                    if newline > limit:
+                        raise FrameTooLarge("line exceeds the size limit")
+                    line = bytes(self._buffer[:newline])
+                    del self._buffer[: newline + 1]
+                    return line
+                if len(self._buffer) > limit:
+                    raise FrameTooLarge("line exceeds the size limit")
+                chunk = await self._recv.read(PROMPT_READ_CHUNK)
+                if not chunk:
+                    if not self._buffer:
+                        raise PromptError(empty_error, "stream ended before a line")
+                    if require_newline:
+                        raise PromptError(
+                            empty_error, "stream ended before a line terminator"
+                        )
+                    line = bytes(self._buffer)
+                    self._buffer.clear()
+                    return line
+                self._buffer.extend(chunk)
+
+        try:
+            return await asyncio.wait_for(_read(), timeout=timeout)
+        except asyncio.TimeoutError as exc:
+            raise PromptError(ERR_TIMEOUT, "line was not received in time") from exc
+
+
+def parse_attachment_chunk(raw: bytes) -> tuple[str, bytes]:
+    if raw.endswith(b"\n"):
+        raw = raw[:-1]
+        if raw.endswith(b"\r"):
+            raw = raw[:-1]
+    if len(raw) > MAX_FRAME_BYTES:
+        raise FrameTooLarge("attachment line exceeds the size limit")
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise PromptError(ERR_INVALID_ATTACHMENT, "invalid attachment chunk") from exc
+    if not isinstance(payload, dict) or payload.get("type") != "attachment":
+        raise PromptError(ERR_INVALID_ATTACHMENT, "invalid attachment frame type")
+    attachment_id = payload.get("id")
+    if not isinstance(attachment_id, str) or not ATTACHMENT_ID_RE.fullmatch(
+        attachment_id
+    ):
+        raise PromptError(ERR_INVALID_ATTACHMENT, "invalid attachment id")
+    data = payload.get("data")
+    if not isinstance(data, str) or not data:
+        raise PromptError(ERR_INVALID_ATTACHMENT, "invalid attachment data")
+    try:
+        encoded = data.encode("ascii")
+        decoded = base64.b64decode(encoded, validate=True)
+    except (UnicodeEncodeError, ValueError, binascii.Error) as exc:
+        raise PromptError(ERR_INVALID_ATTACHMENT, "invalid attachment base64") from exc
+    if not decoded or base64.b64encode(decoded) != encoded:
+        raise PromptError(ERR_INVALID_ATTACHMENT, "non-canonical attachment base64")
+    return attachment_id, decoded
+
+
+async def assemble_attachments(
+    reader: LineReader,
+    attachments: tuple[Attachment, ...],
+    deadline: float,
+) -> tuple[AttachmentData, ...]:
+    if not attachments:
+        return ()
+    by_id = {item.id: item for item in attachments}
+    buffers = {item.id: bytearray() for item in attachments}
+    completed: set[str] = set()
+    while len(completed) < len(attachments):
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            raise PromptError(ERR_TIMEOUT, "attachment upload deadline exceeded")
+        try:
+            raw = await reader.read_line(
+                limit=MAX_FRAME_BYTES,
+                timeout=min(ATTACHMENT_IDLE_TIMEOUT, remaining),
+                empty_error=ERR_INVALID_ATTACHMENT,
+                require_newline=True,
+            )
+        except FrameTooLarge:
+            raise PromptError(
+                ERR_ATTACHMENT_TOO_LARGE, "attachment line exceeds the size limit"
+            ) from None
+        attachment_id, data = parse_attachment_chunk(raw)
+        if attachment_id not in by_id or attachment_id in completed:
+            raise PromptError(
+                ERR_INVALID_ATTACHMENT, "unknown or completed attachment id"
+            )
+        buffer = buffers[attachment_id]
+        if len(buffer) + len(data) > by_id[attachment_id].size:
+            raise PromptError(
+                ERR_INVALID_ATTACHMENT, "attachment exceeds declared size"
+            )
+        buffer.extend(data)
+        if len(buffer) == by_id[attachment_id].size:
+            completed.add(attachment_id)
+    trailing = reader.peek_buffered_line()
+    if trailing is not None:
+        try:
+            payload = json.loads(trailing.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            payload = None
+        if isinstance(payload, dict) and payload.get("type") == "attachment":
+            raise PromptError(
+                ERR_INVALID_ATTACHMENT, "attachment set already complete"
+            )
+    return tuple(
+        AttachmentData(metadata=item, data=bytes(buffers.pop(item.id)))
+        for item in attachments
+    )
 
 
 def make_chat_id(public_key: str, session_id: str) -> str:
@@ -935,6 +1572,7 @@ class StreamSession:
         max_delta_bytes: int = MAX_DELTA_BYTES,
         max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
         turn_timeout: float = DEFAULT_TURN_TIMEOUT,
+        negotiated_features: frozenset[str] = frozenset(),
     ) -> None:
         if max_response_bytes <= 0:
             raise ValueError("max_response_bytes must be positive")
@@ -947,6 +1585,9 @@ class StreamSession:
         self.max_delta_bytes = max_delta_bytes
         self.max_response_bytes = max_response_bytes
         self.turn_timeout = turn_timeout
+        self.negotiated_features = frozenset(negotiated_features)
+        self._pending_ui: dict[str, dict] = {}
+        self._file_ref_ids: set[str] = set()
         self.finished = asyncio.Event()
         self.started = False
         self.terminal = False
@@ -955,6 +1596,7 @@ class StreamSession:
         self.bytes_sent = 0
         self.slash_prompt = False
         self._write_lock = asyncio.Lock()
+        self.started_monotonic = time.monotonic()
 
     def _can_write(self) -> bool:
         return not self.terminal and not self.cancelled
@@ -1001,11 +1643,128 @@ class StreamSession:
                 await self.fail(ERR_RESPONSE_TOO_LARGE)
                 return
 
-    async def finish(self) -> None:
-        if not await self._write(done_frame()):
+    async def finish(self, metadata: Optional[dict] = None) -> None:
+        if not await self._write(done_frame(metadata)):
             return
         self.terminal = True
         self.finished.set()
+
+    async def emit_tool(
+        self,
+        tool_id: str,
+        name: str,
+        arguments: dict,
+        *,
+        truncated: bool = False,
+        mode: Optional[str] = None,
+        title: Optional[str] = None,
+        display: Optional[str] = None,
+        request_id: Optional[str] = None,
+    ) -> bool:
+        """Write one bounded ``tool`` frame before the terminal frame.
+
+        A skipped frame is presentation data only; the text stream continues
+        and tool frames do not consume its byte budget.
+        """
+        if not self._can_write():
+            return False
+        is_ui = mode in UI_TOOL_MODES
+        required = "ui-control" if is_ui else "generative-ui"
+        if required not in self.negotiated_features:
+            return False
+        built = _build_tool_frame(
+            tool_id,
+            name,
+            arguments,
+            truncated=truncated,
+            mode=mode,
+            title=title,
+            display=display,
+            request_id=request_id,
+        )
+        if built is None:
+            return False
+        frame, _encoded = built
+        return await self._write(frame)
+
+    async def emit_file_ref(
+        self,
+        frame_id: str,
+        name: str,
+        mime: str,
+        size: int,
+        sha256: Optional[str] = None,
+    ) -> bool:
+        """Offer one file before the terminal frame; ids are unique per stream."""
+        if not self._can_write() or "file-transfer" not in self.negotiated_features:
+            return False
+        if frame_id in self._file_ref_ids:
+            return False
+        frame = file_ref_frame(frame_id, name, mime, size, sha256)
+        if frame is None:
+            return False
+        if not await self._write(frame):
+            return False
+        self._file_ref_ids.add(frame_id)
+        return True
+
+    def register_ui_call(self, request_id: str, tool_call_id: str, mode: str) -> bool:
+        """Reserve one correlated UI request on this stream."""
+        if (
+            not isinstance(request_id, str)
+            or not request_id
+            or not isinstance(tool_call_id, str)
+            or not tool_call_id
+            or mode not in UI_RESPONSE_FOR_MODE
+        ):
+            return False
+        if request_id in self._pending_ui:
+            return False
+        if len(self._pending_ui) >= UI_PENDING_MAX_PER_STREAM:
+            return False
+        self._pending_ui[request_id] = {
+            "tool_call_id": tool_call_id,
+            "mode": mode,
+        }
+        return True
+
+    def accept_ui_response(self, frame: dict) -> bool:
+        """Consume a response only when it matches one reserved request."""
+        pending = self._pending_ui.get(frame.get("request_id"))
+        if pending is None:
+            return False
+        if pending["tool_call_id"] != frame.get("tool_call_id"):
+            return False
+        if UI_RESPONSE_FOR_MODE[pending["mode"]] != frame.get("response_type"):
+            return False
+        del self._pending_ui[frame["request_id"]]
+        return True
+
+    async def emit_tool_wait(
+        self, request_id: str, tool_call_id: str, mode: str
+    ) -> bool:
+        """Announce one pending UI call; non-terminal and bounded."""
+        if not self._can_write() or "ui-control" not in self.negotiated_features:
+            return False
+        if not request_id or not tool_call_id or mode not in UI_TOOL_MODES:
+            return False
+        frame = tool_wait_frame(request_id, tool_call_id, mode)
+        if len(encode_frame(frame)) > MAX_UI_FRAME_BYTES:
+            return False
+        return await self._write(frame)
+
+    async def emit_tool_result(
+        self, request_id: str, tool_call_id: str, mode: str
+    ) -> bool:
+        """Confirm one accepted UI response; non-terminal and bounded."""
+        if not self._can_write() or "ui-control" not in self.negotiated_features:
+            return False
+        if not request_id or not tool_call_id or mode not in UI_TOOL_MODES:
+            return False
+        frame = tool_result_frame(request_id, tool_call_id, mode)
+        if len(encode_frame(frame)) > MAX_UI_FRAME_BYTES:
+            return False
+        return await self._write(frame)
 
     async def fail(self, message: str) -> None:
         if message not in ERROR_VALUES:
@@ -1081,11 +1840,22 @@ class ChannelServer:
         self.model_catalog_provider: Optional[
             Callable[[str, str], Awaitable[Any]]
         ] = None
+        self.command_catalog_provider: Optional[Callable[[], Any]] = None
+        self.session_delete_handler: Optional[
+            Callable[[str, str], Awaitable[bool]]
+        ] = None
+        self.on_ui_response: Optional[Callable[[StreamSession, dict], None]] = None
+        self.on_session_end: Optional[Callable[[StreamSession], None]] = None
+        self.file_offer_provider: Optional[
+            Callable[[str, str], Optional[Any]]
+        ] = None
         self.quotas = quotas or Quotas(
             config.max_prompts_per_client, config.max_prompts_per_minute
         )
         self._server: Optional[asyncio.AbstractServer] = None
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._sessions: dict[str, StreamSession] = {}
+        self._uploads: set[str] = set()
         self._connections = 0
         self._closing = False
         self._rejections = 0
@@ -1094,6 +1864,17 @@ class ChannelServer:
     @property
     def running(self) -> bool:
         return self._server is not None and self._server.is_serving()
+
+    def advertised_features(self) -> list[str]:
+        """Capabilities this server can offer; providers decide the optional ones."""
+        available = set(SERVER_FEATURES)
+        if self.model_catalog_provider is None:
+            available.discard("models")
+        if self.command_catalog_provider is None:
+            available.discard("commands")
+        if self.session_delete_handler is None:
+            available.discard("session-delete")
+        return [feature for feature in SERVER_FEATURES if feature in available]
 
     @property
     def port(self) -> int:
@@ -1111,11 +1892,12 @@ class ChannelServer:
         if host != "127.0.0.1":
             raise ValueError("the ygg listener must bind to 127.0.0.1 only")
         self._closing = False
+        self._loop = asyncio.get_running_loop()
         self._server = await asyncio.start_server(
             self._handle_client,
             host,
             self.config.local_port,
-            limit=MAX_FRAME_BYTES + 2,
+            limit=MAX_UI_FRAME_BYTES + 2,
         )
 
     async def stop(self) -> None:
@@ -1197,11 +1979,21 @@ class ChannelServer:
 
         if not await self._send(
             writer,
-            hello_frame(["models"] if self.model_catalog_provider is not None else []),
+            hello_frame(self.advertised_features()),
         ):
             return
 
-        prompt = await self._read_prompt_frame(reader, writer, client_key)
+        client_features = frozenset(parse_client_features(hello_raw))
+        negotiated = frozenset(
+            feature
+            for feature in self.advertised_features()
+            if feature in client_features
+        )
+
+        lines = LineReader(reader)
+        prompt = await self._read_prompt_frame(
+            lines, writer, client_key, negotiated
+        )
         if prompt is None:
             return
 
@@ -1212,11 +2004,44 @@ class ChannelServer:
             return
 
         chat_id = make_chat_id(client_key, prompt.session_id)
-        if chat_id in self._sessions:
+        if chat_id in self._sessions or chat_id in self._uploads:
             self.quotas.release(client_key)
             self._log_rejection(ERR_SESSION_BUSY)
             await self._send(writer, error_frame(ERR_SESSION_BUSY))
             return
+
+        attachment_data: tuple[AttachmentData, ...] = ()
+        handler = self.prompt_handler
+        if prompt.attachments:
+            if handler is None:
+                self.quotas.release(client_key)
+                await self._send(writer, error_frame(ERR_ATTACHMENT_REJECTED))
+                return
+            try:
+                inspect.signature(handler).bind(prompt, None, "", ())
+            except (TypeError, ValueError):
+                self.quotas.release(client_key)
+                await self._send(writer, error_frame(ERR_ATTACHMENT_REJECTED))
+                return
+            self._uploads.add(chat_id)
+            try:
+                deadline = (
+                    asyncio.get_running_loop().time()
+                    + ATTACHMENT_UPLOAD_TIMEOUT
+                )
+                attachment_data = await assemble_attachments(
+                    lines, prompt.attachments, deadline
+                )
+            except PromptError as exc:
+                self.quotas.release(client_key)
+                await self._send(writer, error_frame(exc.args[0]))
+                return
+            except FrameTooLarge:
+                self.quotas.release(client_key)
+                await self._send(writer, error_frame(ERR_PROMPT_TOO_LARGE))
+                return
+            finally:
+                self._uploads.discard(chat_id)
 
         session = StreamSession(
             writer,
@@ -1225,9 +2050,15 @@ class ChannelServer:
             chat_id=chat_id,
             max_response_bytes=self.config.max_response_bytes,
             turn_timeout=self.config.turn_timeout,
+            negotiated_features=negotiated,
         )
         self._sessions[chat_id] = session
-        drain = asyncio.create_task(self._drain_until_eof(reader, session))
+        if "ui-control" in negotiated:
+            input_task = asyncio.create_task(
+                self._control_reader(lines, session)
+            )
+        else:
+            input_task = asyncio.create_task(self._drain_until_eof(reader, session))
         logger.info(
             "ygg audit: client authenticated key=%s session_id=%s",
             client_key,
@@ -1237,26 +2068,162 @@ class ChannelServer:
             await session.start()
             if session.cancelled:
                 return
-            handler = self.prompt_handler
             if handler is None:
                 await session.fail(ERR_INTERNAL)
             else:
-                await session.run_turn(handler(prompt, session, client_key))
+                await session.run_turn(
+                    self._run_handler(
+                        handler, prompt, session, client_key, attachment_data
+                    )
+                )
         finally:
-            drain.cancel()
+            input_task.cancel()
             self._sessions.pop(chat_id, None)
             self.quotas.release(client_key)
+            if not session.terminal:
+                session.cancel()
+            callback = self.on_session_end
+            if callback is not None:
+                try:
+                    callback(session)
+                except Exception as exc:
+                    logger.debug(
+                        "ygg session-end cleanup failed: %s",
+                        type(exc).__name__,
+                    )
+
+    async def _serve_delete(
+        self, writer: Any, client_key: str, session_id: str
+    ) -> None:
+        handler = self.session_delete_handler
+        if handler is None:
+            await self._send(
+                writer, error_frame(ERR_SESSION_DELETE_UNAVAILABLE)
+            )
+            return
+        chat_id = make_chat_id(client_key, session_id)
+        existing = self._sessions.get(chat_id)
+        if (
+            existing is not None and not existing.terminal
+        ) or chat_id in self._uploads:
+            await self._send(writer, error_frame(ERR_SESSION_BUSY))
+            return
+        try:
+            deleted = bool(
+                await asyncio.wait_for(
+                    handler(client_key, session_id), REQUEST_TIMEOUT
+                )
+            )
+        except PromptError as exc:
+            await self._send(writer, error_frame(exc.args[0]))
+            return
+        except asyncio.TimeoutError:
+            await self._send(writer, error_frame(ERR_TIMEOUT))
+            return
+        except Exception as exc:
+            logger.debug(
+                "ygg session deletion failed: %s", type(exc).__name__
+            )
+            await self._send(writer, error_frame(ERR_INTERNAL))
+            return
+        await self._send(
+            writer,
+            {
+                "type": "delete_session",
+                "session_id": session_id,
+                "deleted": deleted,
+            },
+        )
+
+    async def _serve_file(
+        self, writer: Any, client_key: str, file_id: str, offset: int
+    ) -> None:
+        """Stream one offered file on a dedicated connection."""
+        provider = self.file_offer_provider
+        offer = None
+        if provider is not None:
+            try:
+                offer = provider(client_key, file_id)
+            except Exception as exc:
+                logger.debug(
+                    "ygg file offer lookup failed: %s", type(exc).__name__
+                )
+        size = getattr(offer, "size", None)
+        path = getattr(offer, "path", None)
+        if (
+            offer is None
+            or type(size) is not int
+            or not 0 < size <= MAX_FILE_OFFER_BYTES
+            or not path
+            or offset >= size
+        ):
+            await self._send(writer, error_frame(ERR_FILE_UNAVAILABLE))
+            return
+        try:
+            handle = open(path, "rb")
+        except OSError:
+            await self._send(writer, error_frame(ERR_FILE_UNAVAILABLE))
+            return
+        try:
+            remaining = size - offset
+            handle.seek(offset)
+            position = offset
+            while remaining > 0:
+                chunk = await asyncio.to_thread(
+                    handle.read, min(FILE_DATA_CHUNK_BYTES, remaining)
+                )
+                if not chunk:
+                    await self._send(writer, error_frame(ERR_FILE_UNAVAILABLE))
+                    return
+                encoded = base64.b64encode(chunk).decode("ascii")
+                frame = {
+                    "type": "file_data",
+                    "file_id": file_id,
+                    "offset": position,
+                    "data": encoded,
+                    "eof": len(chunk) == remaining,
+                }
+                if not await self._send(writer, frame):
+                    return
+                position += len(chunk)
+                remaining -= len(chunk)
+        except OSError:
+            await self._send(writer, error_frame(ERR_FILE_UNAVAILABLE))
+        finally:
+            handle.close()
+
+    async def _run_handler(
+        self,
+        handler: PromptHandler,
+        prompt: Prompt,
+        session: StreamSession,
+        client_key: str,
+        attachments: tuple[AttachmentData, ...],
+    ) -> None:
+        try:
+            if attachments:
+                await handler(prompt, session, client_key, attachments)
+            else:
+                await handler(prompt, session, client_key)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("ygg prompt handler failed")
+            await session.fail(ERR_INTERNAL)
 
     async def _read_prompt_frame(
-        self, reader: Any, writer: Any, client_key: str
+        self,
+        lines: LineReader,
+        writer: Any,
+        client_key: str,
+        negotiated: frozenset[str],
     ) -> Optional[Prompt]:
-        """Reads an optional models request, then the one prompt for this exchange."""
+        """Reads optional catalog requests, then the one prompt for this exchange."""
         while True:
-            deadline = asyncio.get_running_loop().time() + REQUEST_TIMEOUT
             try:
-                raw = await self._read_before(reader, deadline)
-                if raw is None:
-                    return None
+                raw = await lines.read_line(
+                    limit=MAX_FRAME_BYTES, timeout=REQUEST_TIMEOUT
+                )
                 if self.model_catalog_provider is not None:
                     session_id = parse_models_request(raw)
                     if session_id is not None:
@@ -1279,6 +2246,54 @@ class ChannelServer:
                         if not await self._send(writer, frame):
                             return None
                         continue
+                if self.command_catalog_provider is not None:
+                    session_id = parse_commands_request(raw)
+                    if session_id is not None:
+                        try:
+                            entries = self.command_catalog_provider(
+                                client_key, session_id
+                            )
+                            if inspect.isawaitable(entries):
+                                entries = await asyncio.wait_for(
+                                    entries, REQUEST_TIMEOUT
+                                )
+                        except Exception as exc:
+                            logger.debug(
+                                "ygg command catalog failed (%s)",
+                                type(exc).__name__,
+                            )
+                            await self._send(
+                                writer,
+                                error_frame(ERR_COMMAND_CATALOG_UNAVAILABLE),
+                            )
+                            return None
+                        frame = commands_frame(entries)
+                        if frame is None:
+                            await self._send(
+                                writer,
+                                error_frame(ERR_COMMAND_CATALOG_UNAVAILABLE),
+                            )
+                            return None
+                        if not await self._send(writer, frame):
+                            return None
+                        continue
+                delete_session_id = parse_delete_request(raw)
+                if delete_session_id is not None:
+                    await self._serve_delete(
+                        writer, client_key, delete_session_id
+                    )
+                    return None
+                file_get = parse_file_get(raw)
+                if file_get is not None:
+                    if "file-transfer" not in negotiated:
+                        await self._send(
+                            writer, error_frame(ERR_FILE_UNAVAILABLE)
+                        )
+                        return None
+                    await self._serve_file(
+                        writer, client_key, file_get[0], file_get[1]
+                    )
+                    return None
                 return parse_prompt(raw)
             except asyncio.TimeoutError:
                 await self._send(writer, error_frame(ERR_TIMEOUT))
@@ -1286,7 +2301,13 @@ class ChannelServer:
             except FrameTooLarge:
                 await self._send(writer, error_frame(ERR_PROMPT_TOO_LARGE))
                 return None
-            except PromptError:
+            except PromptError as exc:
+                code = exc.args[0] if exc.args else ERR_INVALID_PROMPT
+                if code == ERR_TIMEOUT:
+                    await self._send(writer, error_frame(ERR_TIMEOUT))
+                    return None
+                if len(exc.args) > 1 and "stream ended" in str(exc.args[1]):
+                    return None
                 self._log_rejection(ERR_INVALID_PROMPT)
                 await self._send(writer, error_frame(ERR_INVALID_PROMPT))
                 return None
@@ -1296,6 +2317,50 @@ class ChannelServer:
         if timeout <= 0:
             raise asyncio.TimeoutError
         return await asyncio.wait_for(read_frame(reader), timeout=timeout)
+
+    async def _control_reader(self, lines: LineReader, session: StreamSession) -> None:
+        """Read correlated client ``ui_response`` frames after the prompt.
+
+        Only frames matching a reserved request reach ``on_ui_response``;
+        unknown, malformed, stale, duplicate, or oversized frames are ignored.
+        Stops on terminal frame, client EOF, cancellation, or the turn timeout.
+        """
+        try:
+            while not session.terminal and not session.cancelled:
+                try:
+                    raw = await lines.read_line(
+                        limit=MAX_UI_FRAME_BYTES,
+                        timeout=session.turn_timeout,
+                    )
+                except PromptError as exc:
+                    if exc.args and exc.args[0] == ERR_TIMEOUT:
+                        await session.fail(ERR_TIMEOUT)
+                    else:
+                        session.cancel()
+                    return
+                except FrameTooLarge:
+                    logger.info("ygg audit: oversized ui frame; closing stream")
+                    session.cancel()
+                    return
+                frame = parse_ui_response(raw)
+                if frame is None:
+                    await asyncio.sleep(0)
+                    continue
+                if not session.accept_ui_response(frame):
+                    continue
+                callback = self.on_ui_response
+                if callback is None:
+                    continue
+                try:
+                    callback(session, frame)
+                except Exception as exc:
+                    logger.debug(
+                        "ygg ui_response routing failed: %s", type(exc).__name__
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.debug("ygg control reader stopped: %s", type(exc).__name__)
 
     async def _drain_until_eof(self, reader: Any, session: StreamSession) -> None:
         try:

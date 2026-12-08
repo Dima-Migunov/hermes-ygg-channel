@@ -1,0 +1,12 @@
+{
+  "schema": 1,
+  "protocol": 3,
+  "contract_version": "1",
+  "sha256": "ead79cc251c67f12cce2fd5f8bd353bb7607b23a40fdfcbae4903aae750a43e1",
+  "schemas": {
+    "present": "present.schema.json",
+    "prompt_user": "prompt_user.schema.json",
+    "render_spec": "render_spec.schema.json"
+  },
+  "guidance": "guidance.txt"
+}

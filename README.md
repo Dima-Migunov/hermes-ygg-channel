@@ -34,6 +34,7 @@ Every setting is an optional environment variable declared in `plugin.yaml`.
 | `HERMES_YGG_ALLOWLIST` | empty | Bootstrap client public keys. |
 | `HERMES_YGG_BIN` | unset | Local `yggstack` executable; skips the download. |
 | `HERMES_YGG_STATE_DIR` | plugin directory | `ygg.key`, `ygg.conf`, `allowlist.json`, `yggstack/`. |
+| `HERMES_YGG_FILES_DIR` | unset | Directory the assistant may offer through `serve_files`; unset disables file delivery. |
 | `HERMES_YGG_MAX_CONNECTIONS` | `64` | Concurrent TCP connections, including unauthenticated ones. |
 | `HERMES_YGG_MAX_PROMPTS_PER_CLIENT` | `2` | Prompts in flight per client key. |
 | `HERMES_YGG_MAX_PROMPTS_PER_MINUTE` | `30` | Prompts per client key in a sliding 60-second window. |
@@ -99,7 +100,9 @@ current user, or group- or world-writable.
 
 Each exchange uses one TCP connection. Frames are UTF-8 JSON objects, one per
 line, encoded compactly and terminated by a single `\n`. A line longer than
-64 KiB fails the exchange with `prompt_too_large`. Unknown JSON fields are
+64 KiB fails the exchange with `prompt_too_large`, except on a connection that
+negotiated `ui-control`, where `tool`, `tool_wait`, `tool_result`, and
+`ui_response` frames are capped at 256 KiB instead. Unknown JSON fields are
 ignored.
 
 The server speaks first with a fresh 32-byte nonce:
@@ -111,7 +114,7 @@ The server speaks first with a fresh 32-byte nonce:
 The client answers with its first frame:
 
 ```json
-{"type":"hello","protocol":1,"pubkey":"<64 hex>","nonce":"<same nonce>","sig":"<128 hex>","features":[]}
+{"type":"hello","protocol":1,"pubkey":"<64 hex>","nonce":"<same nonce>","sig":"<128 hex>","features":["models","commands","attachments","generative-ui","ui-control","session-delete","file-transfer"]}
 ```
 
 `sig` is the client's Ed25519 signature over the ASCII bytes of
@@ -145,23 +148,32 @@ def sign_hello(private_key: Ed25519PrivateKey, nonce: str) -> dict:
 An accepted hello is answered on the same connection:
 
 ```json
-{"type":"hello","protocol":1,"features":["models"]}
+{"type":"hello","protocol":1,"features":["models","commands","attachments","generative-ui","ui-control","session-delete","file-transfer"]}
 ```
 
-`features` lists optional capabilities. `models` means the server can answer a
-bounded model catalog request before the prompt. A server without a model
-catalog advertises an empty list.
+`features` lists optional capabilities; a feature is active only when both
+sides advertise it. An absent or empty array means the base text path only.
+Recognized features:
+
+| Feature | Meaning |
+| --- | --- |
+| `models` | The model catalog request is available. |
+| `commands` | The slash-command catalog request is available. |
+| `attachments` | Prompts may declare and upload attachments. |
+| `generative-ui` | The server may emit `tool` frames. |
+| `ui-control` | UI `tool`, `tool_wait`, `tool_result`, and `ui_response` frames may use 256 KiB. |
+| `session-delete` | The `delete_session` request is available. |
+| `file-transfer` | The server may emit `file_ref` offers and serve `file_get` downloads. |
 
 ### Model catalog
 
-Before its prompt, a client may request the model catalog:
+A client may request the model catalog on a dedicated connection:
 
 ```json
 {"type":"models","session_id":"default"}
 ```
 
-The server replies on the same connection with a bounded catalog and then waits
-for the prompt:
+The server replies with a bounded catalog:
 
 ```json
 {"type":"models","providers":[{"slug":"openai","name":"OpenAI","models":["gpt-5.1"],"total_models":1,"is_current":true}],"current_model":"gpt-5.1","current_provider":"openai"}
@@ -170,28 +182,46 @@ for the prompt:
 The catalog frame is capped at 64 KiB; invalid provider rows are dropped and
 models are trimmed until the frame fits. A client switches models by sending a
 normal prompt `/model <model> --provider <slug>`; the gateway streams the
-switch confirmation as an ordinary turn. The `models` frame is optional, and a
-client that never sends it behaves exactly like protocol 1.
+switch confirmation as an ordinary turn.
 
-The client then sends exactly one prompt:
+### Command catalog
+
+A client may request the slash-command catalog on a dedicated connection:
+
+```json
+{"type":"commands","session_id":"default"}
+```
+
+```json
+{"type":"commands","commands":[{"name":"model","description":"Switch model","category":"Core","argument_mode":"text","args_hint":"<model>","aliases":["models"]}]}
+```
+
+The catalog is capped at 64 KiB and 200 entries; entries with an empty name or
+an over-long field are dropped. An unavailable source answers
+`command_catalog_unavailable`.
+
+### Prompt
+
+The client sends exactly one prompt:
 
 ```json
 {"type":"prompt","session_id":"default","text":"hello"}
 ```
 
-`text` must be a non-empty string. `session_id` is optional; absent, `null`,
-blank, or whitespace-only values become `default`. Any other value must match
-`^(?!.*\.\.)[A-Za-z0-9_.-]{1,128}$`. Additional frames after the prompt are
-ignored.
+`text` must be a string and non-empty unless the prompt declares attachments.
+`session_id` is optional; absent, `null`, blank, or whitespace-only values
+become `default`. Any other value must match
+`^(?!.*\.\.)[A-Za-z0-9_.-]{1,128}$`.
 
-The server replies with exactly one `start`, zero or more `delta` frames, and
+The server replies with exactly one `start`, zero or more optional frames, and
 exactly one terminal frame:
 
 ```json
 {"type":"start","session_id":"default"}
+{"type":"tool","id":"call-1","name":"read_file","arguments":{"path":"/tmp/x"},"truncated":false}
 {"type":"delta","content":"Hello"}
 {"type":"delta","content":" there"}
-{"type":"done"}
+{"type":"done","metadata":{"schema":1,"generated_at":"2026-12-08T10:00:00.000Z","latency_ms":42,"model":"gpt-5.1","provider":"openai"}}
 ```
 
 Delta content is append-only and never repeats text already sent. Each delta
@@ -199,14 +229,98 @@ carries at most 16 KiB of UTF-8 content split on character boundaries. The
 terminal frame is either `done` or `error`; no frame follows it and the server
 closes the connection.
 
+`tool` frames are display data only: they never change delta text or the
+terminal outcome. An ordinary frame is capped at 16 KiB. With `ui-control`
+negotiated, a UI frame may carry `mode` (`present`, `prompt_user`,
+`render_spec`), `title`, `display` (`inline` or `standalone`), and
+`request_id`, and is capped at 256 KiB. The optional `done.metadata` object is
+validated; malformed or oversized metadata is omitted without failing the turn.
+
 ```json
 {"type":"error","message":"timeout"}
 ```
 
 Error values are stable: `invalid_prompt`, `protocol_unsupported`,
 `prompt_too_large`, `unauthorized`, `rate_limited`, `too_many_connections`,
-`session_busy`, `response_too_large`, `timeout`, and `internal_error`. Error
-frames carry no paths, stack traces, or secrets.
+`session_busy`, `response_too_large`, `timeout`, `internal_error`,
+`command_catalog_unavailable`, `invalid_attachment`, `attachment_too_large`,
+`attachment_rejected`, `file_unavailable`, and `session_delete_unavailable`.
+Error frames carry no paths, stack traces, or secrets.
+
+### Attachments
+
+When `attachments` is negotiated, a prompt may declare files and then upload
+their bytes as base64 `attachment` frames after the prompt line:
+
+```json
+{"type":"prompt","session_id":"default","text":"look","attachments":[{"id":"a1","name":"report.txt","mime":"text/plain","size":11}]}
+{"type":"attachment","id":"a1","data":"aGVsbG8gd29ybGQ="}
+```
+
+Limits: at most 10 attachments, 10 MiB each, 25 MiB in total, and each encoded
+line stays within 64 KiB. Every declared id must receive exactly its declared
+size; duplicate, unknown, missing, malformed, or oversized data rejects the
+prompt with `invalid_attachment` or `attachment_too_large` before the assistant
+is invoked. A server that cannot pass attachments to the gateway answers
+`attachment_rejected`.
+
+### UI control
+
+When `ui-control` is negotiated, the server may emit a UI `tool` frame followed
+by `tool_wait`; the client answers on the same connection:
+
+```json
+{"type":"tool_wait","request_id":"req-1","tool_call_id":"call-1","mode":"prompt_user"}
+{"type":"ui_response","request_id":"req-1","tool_call_id":"call-1","response_type":"answer","payload":{"value":"yes"}}
+{"type":"tool_result","request_id":"req-1","tool_call_id":"call-1","mode":"prompt_user"}
+```
+
+`response_type` is `answer` for `prompt_user` and `spec_validation` for
+`render_spec`. A response is accepted only when its request id, tool-call id,
+and response type match a pending call on the current connection. Duplicate,
+wrong-request, and post-terminal responses are ignored; `tool_wait` and
+`tool_result` are idempotent and never terminate the turn.
+
+### File offers and downloads
+
+When `file-transfer` is negotiated, the assistant may offer files before the
+terminal frame:
+
+```json
+{"type":"file_ref","id":"file-1","name":"report.txt","mime":"text/plain","size":11,"sha256":"<64 hex>"}
+```
+
+Nothing is transferred until the client asks. A download uses a dedicated
+connection, completes the signed hello, and sends one request:
+
+```json
+{"type":"file_get","file_id":"file-1","offset":0}
+```
+
+The server answers with one or more `file_data` frames and honors the offset:
+
+```json
+{"type":"file_data","file_id":"file-1","offset":0,"data":"aGVsbG8gd29ybGQ=","eof":true}
+```
+
+Only files offered to that authenticated client are served; ids are scoped to
+the client, offsets must be below the declared size, chunks are at most 36 KiB
+decoded, and a file above 256 GiB is never offered. An unknown, expired, or
+foreign id answers `file_unavailable`.
+
+### Session deletion
+
+When `session-delete` is negotiated, the client may delete the agent-side
+session on a dedicated connection:
+
+```json
+{"type":"delete_session","session_id":"default"}
+{"type":"delete_session","session_id":"default","deleted":true}
+```
+
+`deleted:false` means the agent session was already absent and counts as
+success. A prompt in flight for the same pair answers `session_busy`; an
+unsupported server answers `session_delete_unavailable`.
 
 ## Sessions and limits
 

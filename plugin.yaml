@@ -1,7 +1,7 @@
 name: ygg-channel
 label: Yggdrasil Channel
 kind: platform
-version: 0.2.0
+version: 0.3.0
 description: >
   Direct Yggdrasil channel for Hermes Agent. The plugin provisions and
   supervises a userspace yggstack node, exposes a loopback listener on the
@@ -46,6 +46,12 @@ optional_env:
       Directory for ygg.key, ygg.conf, allowlist.json, and the managed
       yggstack binary.
     prompt: State directory (or empty for the plugin directory)
+    password: false
+  - name: HERMES_YGG_FILES_DIR
+    description: >
+      Directory the assistant may offer files from through `serve_files`.
+      Unset disables assistant-to-user file delivery.
+    prompt: Served files directory (or empty to disable file delivery)
     password: false
   - name: HERMES_YGG_MAX_CONNECTIONS
     description: Concurrent TCP connections, including unauthenticated ones.
