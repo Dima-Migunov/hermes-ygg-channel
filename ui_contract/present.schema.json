@@ -1,6 +1,6 @@
 {
   "name": "present",
-  "description": "Render display-only structured UI for an Iroh user using the generated generative-ui vocabulary. Each component uses the canonical _type discriminator; data must stay within the UI frame limit.",
+  "description": "Render display-only structured UI for an Ygg user using the generated generative-ui vocabulary. Each component uses the canonical _type discriminator; data must stay within the UI frame limit.",
   "parameters": {
     "type": "object",
     "properties": {

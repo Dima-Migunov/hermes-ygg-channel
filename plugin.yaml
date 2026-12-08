@@ -1,7 +1,14 @@
 name: ygg-channel
 label: Yggdrasil Channel
 kind: platform
-version: 0.3.0
+provides_tools:
+  - ygg_present
+  - ygg_prompt_user
+  - ygg_render_spec
+  - ygg_serve_files
+provides_hooks:
+  - pre_tool_call
+version: 0.3.1
 description: >
   Direct Yggdrasil channel for Hermes Agent. The plugin provisions and
   supervises a userspace yggstack node, exposes a loopback listener on the

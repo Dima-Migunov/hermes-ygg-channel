@@ -11,18 +11,42 @@ import asyncio
 import hashlib
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
+PLATFORM_NAME = "ygg"
 UI_CONTRACT_DIR = Path(__file__).resolve().parent / "ui_contract"
 # This is the renderer's generative-ui contract version, not the wire hello.
 UI_CONTRACT_PROTOCOL = 3
 UI_CONTRACT_SCHEMA = 1
 UI_CONTRACT_VERSION = "1"
 UI_CONTRACT_MAX_BYTES = 512 * 1024
+TOOL_PREFIX = "ygg_"
 UI_TOOL_NAMES = ("present", "prompt_user", "render_spec")
+OWNED_TOOL_NAMES = frozenset((*UI_TOOL_NAMES, "serve_files"))
+_PREFIXED_TOOL_RE = re.compile(r"`([a-z_]+)`")
+
+
+def registered_tool_name(name: str) -> str:
+    """Model-facing name; the wire contract keeps the unprefixed name."""
+    return f"{TOOL_PREFIX}{name}" if name in OWNED_TOOL_NAMES else name
+
+
+def base_tool_name(name: str) -> str:
+    if isinstance(name, str) and name.startswith(TOOL_PREFIX):
+        candidate = name[len(TOOL_PREFIX):]
+        if candidate in OWNED_TOOL_NAMES:
+            return candidate
+    return name
+
+
+def _prefixed_guidance(text: str) -> str:
+    return _PREFIXED_TOOL_RE.sub(
+        lambda match: f"`{registered_tool_name(match.group(1))}`", text
+    )
 
 _service: Any = None
 _contract: Optional[dict] = None
@@ -114,7 +138,9 @@ def _load_contract() -> Optional[dict]:
 
 def ui_guidance() -> str:
     contract = _load_contract()
-    return "" if contract is None else contract["guidance"]
+    if contract is None:
+        return ""
+    return _prefixed_guidance(contract["guidance"])
 
 
 def _present(args: dict, **kwargs: Any) -> str:
@@ -165,12 +191,16 @@ def register_tools(ctx: Any) -> bool:
 
     try:
         for name in UI_TOOL_NAMES:
+            registered = registered_tool_name(name)
+            schema = dict(contract["schemas"][name])
+            schema["name"] = registered
             registration = register_tool(
-                name=name,
+                name=registered,
                 toolset="ygg",
-                schema=contract["schemas"][name],
+                schema=schema,
                 handler=_HANDLERS[name],
                 is_async=name in _ASYNC_TOOLS,
+                default_platforms=(PLATFORM_NAME,),
             )
             if registration is None:
                 return False

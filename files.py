@@ -19,7 +19,9 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-SERVE_FILES_TOOL_NAME = "serve_files"
+PLATFORM_NAME = "ygg"
+TOOL_PREFIX = "ygg_"
+SERVE_FILES_TOOL_NAME = f"{TOOL_PREFIX}serve_files"
 MAX_SERVE_PATHS = 10
 MAX_CAPTION = 2000
 MAX_HASH_BYTES = 512 * 1024 * 1024
@@ -185,6 +187,7 @@ def register_serve_files(ctx: Any, service: Any, root: Optional[Path]) -> bool:
             schema=_SERVE_FILES_SCHEMA,
             handler=_serve_files,
             is_async=True,
+            default_platforms=(PLATFORM_NAME,),
         )
     except Exception as exc:
         logger.debug("ygg serve_files skipped: %s", type(exc).__name__)

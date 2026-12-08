@@ -65,6 +65,17 @@ TOOL_ARG_UI_KEYS_MAX = 256
 TOOL_ARG_UI_ITEMS_MAX = 256
 TOOL_ARG_UI_DEPTH_MAX = 16
 UI_TOOL_NAMES = frozenset({"present", "prompt_user", "render_spec"})
+TOOL_PREFIX = "ygg_"
+OWNED_TOOL_NAMES = frozenset((*UI_TOOL_NAMES, "serve_files"))
+
+
+def _base_tool_name(name: str) -> str:
+    """Map a prefixed registration name back to the wire/tool mode name."""
+    if isinstance(name, str) and name.startswith(TOOL_PREFIX):
+        candidate = name[len(TOOL_PREFIX):]
+        if candidate in OWNED_TOOL_NAMES:
+            return candidate
+    return name
 TOOL_MATCH_PREFIX = 24
 TOOL_MATCH_MIN = 8
 TOOL_ANNOUNCED_MAX = 256
@@ -291,7 +302,7 @@ def _bound_tool_arguments(
     """Return ``(object, truncated)`` or None when no safe object can be built."""
     if not isinstance(arguments, Mapping):
         return None
-    ui_mode = tool_name in UI_TOOL_NAMES
+    ui_mode = _base_tool_name(tool_name) in UI_TOOL_NAMES
     limit = TOOL_ARG_UI_MAX_BYTES if ui_mode else TOOL_ARG_MAX_BYTES
     truncated = [False]
     bounded = _bound_tool_value(arguments, 0, truncated, ui_mode=ui_mode)
@@ -370,7 +381,7 @@ def _tool_call_record(call: Any) -> Optional[dict]:
     identifier = _read_field(call, "id", "tool_call_id")
     return {
         "id": identifier if isinstance(identifier, str) else "",
-        "name": name,
+        "name": _base_tool_name(name),
         "arguments": dict(raw_arguments),
     }
 
@@ -1041,6 +1052,7 @@ class ChannelService:
             return
         if not isinstance(name, str) or not name:
             return
+        name = _base_tool_name(name)
         if isinstance(arguments, str):
             try:
                 arguments = json.loads(
@@ -2028,7 +2040,7 @@ def register(ctx: Any) -> None:
     if serve_files_available:
         platform_hint = (
             f"{platform_hint}\n\nAssistant-to-user file delivery IS supported "
-            "via the `serve_files` tool: call it only when the user explicitly "
+            "via the `ygg_serve_files` tool: call it only when the user explicitly "
             "asks to send, download, or receive a file in the current message."
         )
 

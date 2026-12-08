@@ -34,7 +34,7 @@ Every setting is an optional environment variable declared in `plugin.yaml`.
 | `HERMES_YGG_ALLOWLIST` | empty | Bootstrap client public keys. |
 | `HERMES_YGG_BIN` | unset | Local `yggstack` executable; skips the download. |
 | `HERMES_YGG_STATE_DIR` | plugin directory | `ygg.key`, `ygg.conf`, `allowlist.json`, `yggstack/`. |
-| `HERMES_YGG_FILES_DIR` | unset | Directory the assistant may offer through `serve_files`; unset disables file delivery. |
+| `HERMES_YGG_FILES_DIR` | unset | Directory the assistant may offer through `ygg_serve_files`; unset disables file delivery. |
 | `HERMES_YGG_MAX_CONNECTIONS` | `64` | Concurrent TCP connections, including unauthenticated ones. |
 | `HERMES_YGG_MAX_PROMPTS_PER_CLIENT` | `2` | Prompts in flight per client key. |
 | `HERMES_YGG_MAX_PROMPTS_PER_MINUTE` | `30` | Prompts per client key in a sliding 60-second window. |
