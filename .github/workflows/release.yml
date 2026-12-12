@@ -1,39 +1,80 @@
 name: release
 
 on:
-  workflow_dispatch:
-  release:
-    types: [published]
   push:
-    tags:
-      - "yggstack-*"
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      part:
+        description: Version part to bump
+        required: true
+        default: auto
+        type: choice
+        options: [auto, patch, minor, major]
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
 jobs:
-  yggstack:
+  release:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      !startsWith(github.event.head_commit.message || '', 'chore: release v')
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.release_tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install test dependencies
+        run: python -m pip install "cryptography>=46.0" "pytest>=9.0" "pytest-asyncio>=1.4" "pyyaml>=6.0"
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Cut the release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_PART: ${{ inputs.part || 'auto' }}
+        run: python scripts/release.py "$RELEASE_PART"
+
+      - name: Read the release tag
+        id: release_tag
+        run: echo "tag=$(git describe --tags --abbrev=0 --match 'v[0-9]*')" >> "$GITHUB_OUTPUT"
+
+  yggstack-assets:
+    needs: release
+    if: needs.release.outputs.tag != ''
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
         with:
-          python-version: "3.14"
+          ref: ${{ needs.release.outputs.tag }}
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
       - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install cryptography
+        run: python -m pip install "cryptography>=46.0"
+
       - name: Fetch and verify pinned yggstack assets
         run: python3 scripts/fetch_yggstack.py --output dist
-      - name: Publish the pinned assets
+
+      - name: Attach assets to the plugin release
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          version="$(python3 scripts/fetch_yggstack.py --version)"
-          tag="yggstack-${version}"
-          if ! gh release view "${tag}" >/dev/null 2>&1; then
-            gh release create "${tag}" \
-              --title "yggstack ${version}" \
-              --notes "Pinned upstream yggstack ${version} assets, verified by SHA-256."
-          fi
-          gh release upload "${tag}" dist/* --clobber
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: gh release upload "$TAG" dist/* --clobber --repo "${{ github.repository }}"

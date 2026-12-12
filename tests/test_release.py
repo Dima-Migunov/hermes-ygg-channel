@@ -51,9 +51,10 @@ def test_workflows_parse_and_wire_the_helper():
     assert release["jobs"]
     assert tests["jobs"]
     release_text = (ROOT / ".github" / "workflows" / "release.yml").read_text()
+    assert "scripts/release.py" in release_text
     assert "scripts/fetch_yggstack.py" in release_text
     assert "gh release upload" in release_text
-    assert "yggstack-*" in release_text
+    assert "yggstack-*" not in release_text
     test_text = (ROOT / ".github" / "workflows" / "test.yml").read_text()
     assert "python3 -m pytest -q" in test_text
     assert "python3 -m compileall -q ." in test_text

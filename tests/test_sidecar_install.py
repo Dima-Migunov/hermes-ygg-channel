@@ -154,4 +154,5 @@ def test_pin_table_version_and_digests_are_recorded():
     assert install.ASSETS
     for asset in install.ASSETS.values():
         assert len(asset.sha256) == 64
-        assert asset.url.startswith(install.RELEASE_BASE)
+        expected = f"{install.RELEASE_BASE}/v{install.plugin_version()}/{asset.name}"
+        assert asset.url == expected

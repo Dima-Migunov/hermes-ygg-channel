@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import platform
+import re
 import sys
 import tempfile
 import urllib.request
@@ -20,15 +21,27 @@ except ImportError:
     ChannelConfig = transport.ChannelConfig
 from .errors import SidecarUnavailable
 # Newest published upstream yggstack release. The plugin re-publishes these
-# assets under the stable release tag ``yggstack-<version>``; digests are the
+# assets on its own ``v<plugin version>`` release (the version in plugin.yaml,
+# the same convention as the sibling iroh-channel plugin); digests are the
 # upstream GitHub release digests recorded on 2026-12-07.
 YGGSTACK_VERSION = "1.0.7"
 RELEASE_REPO = "Dima-Migunov/hermes-ygg-channel"
-RELEASE_BASE = (
-    f"https://github.com/{RELEASE_REPO}/releases/download/"
-    f"yggstack-{YGGSTACK_VERSION}"
-)
+RELEASE_BASE = f"https://github.com/{RELEASE_REPO}/releases/download"
+PLUGIN_VERSION_PATTERN = re.compile(r"(?m)^version\s*:\s*([^\s#]+)\s*$")
 CHUNK = 64 * 1024
+
+
+def plugin_version() -> str:
+    """The plugin version from plugin.yaml, used as the release tag."""
+    manifest = Path(__file__).resolve().parent.parent / "plugin.yaml"
+    try:
+        text = manifest.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise SidecarUnavailable("plugin version unavailable") from exc
+    match = PLUGIN_VERSION_PATTERN.search(text)
+    if not match:
+        raise SidecarUnavailable("plugin version unavailable")
+    return match.group(1)
 
 
 @dataclass(frozen=True)
@@ -38,7 +51,7 @@ class Asset:
 
     @property
     def url(self) -> str:
-        return f"{RELEASE_BASE}/{self.name}"
+        return f"{RELEASE_BASE}/v{plugin_version()}/{self.name}"
 
 
 ASSETS: dict[tuple[str, str], Asset] = {

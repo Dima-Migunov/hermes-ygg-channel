@@ -47,7 +47,8 @@ never echoes the value.
 ## Sidecar and state
 
 The plugin runs the pinned `yggstack` release `1.0.7` from its own GitHub
-release assets. The download is verified against the pinned SHA-256 digest
+release assets, attached to the plugin release matching its version in
+`plugin.yaml`. The download is verified against the pinned SHA-256 digest
 before it is stored or executed; a mismatch leaves the platform `unavailable`
 and the binary is never run. `HERMES_YGG_BIN` points at a local executable for
 air-gapped hosts and skips the download entirely.
