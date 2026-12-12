@@ -24,7 +24,16 @@ TOOL_PREFIX = "ygg_"
 SERVE_FILES_TOOL_NAME = f"{TOOL_PREFIX}serve_files"
 MAX_SERVE_PATHS = 10
 MAX_CAPTION = 2000
-MAX_HASH_BYTES = 512 * 1024 * 1024
+HASH_CHUNK_BYTES = 256 * 1024
+
+
+def _sha256_file(path: Path) -> str:
+    """Streamed SHA-256; memory stays bounded at any file size."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(HASH_CHUNK_BYTES):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 _SERVE_FILES_SCHEMA = {
     "name": SERVE_FILES_TOOL_NAME,
@@ -128,14 +137,10 @@ async def _offer_paths(
             size = path.stat().st_size
         except OSError:
             return json.dumps({"ok": False, "error": "unreadable"})
-        digest = None
-        if size <= MAX_HASH_BYTES:
-            try:
-                digest = await asyncio.to_thread(
-                    lambda: hashlib.sha256(path.read_bytes()).hexdigest()
-                )
-            except OSError:
-                return json.dumps({"ok": False, "error": "unreadable"})
+        try:
+            digest = await asyncio.to_thread(_sha256_file, path)
+        except OSError:
+            return json.dumps({"ok": False, "error": "unreadable"})
         file_id = secrets.token_hex(12)
         offer = SimpleNamespace(
             id=file_id,

@@ -115,7 +115,7 @@ The server speaks first with a fresh 32-byte nonce:
 The client answers with its first frame:
 
 ```json
-{"type":"hello","protocol":1,"pubkey":"<64 hex>","nonce":"<same nonce>","sig":"<128 hex>","features":["models","commands","attachments","generative-ui","ui-control","session-delete","file-transfer"]}
+{"type":"hello","protocol":1,"pubkey":"<64 hex>","nonce":"<same nonce>","sig":"<128 hex>","features":["models","commands","attachments","generative-ui","ui-control","session-delete","file-transfer","file-transfer-binary"]}
 ```
 
 `sig` is the client's Ed25519 signature over the ASCII bytes of
@@ -149,7 +149,7 @@ def sign_hello(private_key: Ed25519PrivateKey, nonce: str) -> dict:
 An accepted hello is answered on the same connection:
 
 ```json
-{"type":"hello","protocol":1,"features":["models","commands","attachments","generative-ui","ui-control","session-delete","file-transfer"]}
+{"type":"hello","protocol":1,"features":["models","commands","attachments","generative-ui","ui-control","session-delete","file-transfer","file-transfer-binary"]}
 ```
 
 `features` lists optional capabilities; a feature is active only when both
@@ -165,6 +165,7 @@ Recognized features:
 | `ui-control` | UI `tool`, `tool_wait`, `tool_result`, and `ui_response` frames may use 256 KiB. |
 | `session-delete` | The `delete_session` request is available. |
 | `file-transfer` | The server may emit `file_ref` offers and serve `file_get` downloads. |
+| `file-transfer-binary` | Downloads use the binary mode below instead of base64 `file_data` frames. Advertised only while file serving is available. |
 
 ### Model catalog
 
@@ -307,7 +308,19 @@ The server answers with one or more `file_data` frames and honors the offset:
 Only files offered to that authenticated client are served; ids are scoped to
 the client, offsets must be below the declared size, chunks are at most 36 KiB
 decoded, and a file above 256 GiB is never offered. An unknown, expired, or
-foreign id answers `file_unavailable`.
+foreign id answers `file_unavailable`. Every offer carries a streamed
+SHA-256 `sha256` digest (no size gate); verify the assembled file after
+either mode.
+
+When `file-transfer-binary` is also negotiated, a download instead switches
+the dedicated connection to a counted raw stream: one `file_data_start`
+header line (`file_id`, `offset`, `size`, `remaining`), then exactly
+`remaining` raw file bytes with no base64 or per-chunk framing, then the
+server closes the connection. Refusals stay pre-payload `file_unavailable`
+frames; a connection that ends early is resumed by re-sending the current
+local length as `offset`. Server download writes that make no progress for
+30 seconds are aborted and remain resumable. Without the binary feature,
+the text `file_data` mode above is unchanged.
 
 ### Session deletion
 

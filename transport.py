@@ -82,6 +82,8 @@ FILE_REF_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 FILE_REF_NAME_MAX = 255
 FILE_REF_MIME_MAX = 255
 FILE_DATA_CHUNK_BYTES = 36 * 1024
+FILE_BINARY_CHUNK_BYTES = 256 * 1024
+FILE_DOWNLOAD_IDLE_TIMEOUT = 30.0
 
 MAX_ATTACHMENTS = 10
 MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
@@ -146,6 +148,7 @@ SERVER_FEATURES = (
     "ui-control",
     "session-delete",
     "file-transfer",
+    "file-transfer-binary",
 )
 MAX_CLIENT_FEATURES = 64
 
@@ -950,6 +953,53 @@ def file_ref_frame(
     if sha256 is not None:
         frame["sha256"] = sha256
     return frame if validate_file_ref(frame) else None
+
+
+def validate_file_data_start(frame: Any) -> bool:
+    """Validate a binary-download ``file_data_start`` header frame."""
+    if not isinstance(frame, dict) or frame.get("type") != "file_data_start":
+        return False
+    frame_id = frame.get("file_id")
+    if not isinstance(frame_id, str) or not FILE_REF_ID_RE.match(frame_id):
+        return False
+    offset = frame.get("offset")
+    size = frame.get("size")
+    remaining = frame.get("remaining")
+    if type(offset) is not int or offset < 0:
+        return False
+    if type(size) is not int or not 0 < size <= MAX_FILE_OFFER_BYTES:
+        return False
+    if type(remaining) is not int or remaining != size - offset or remaining <= 0:
+        return False
+    try:
+        return len(encode_frame(frame)) <= MAX_FRAME_BYTES
+    except (TypeError, ValueError):
+        return False
+
+
+def file_data_start_frame(
+    file_id: str, offset: int, size: int
+) -> Optional[dict]:
+    """Binary-download header for ``size - offset`` remaining bytes, or None."""
+    if type(offset) is not int or type(size) is not int:
+        return None
+    frame = {
+        "type": "file_data_start",
+        "file_id": file_id,
+        "offset": offset,
+        "size": size,
+        "remaining": size - offset,
+    }
+    return frame if validate_file_data_start(frame) else None
+
+
+def parse_file_data_start(raw: bytes) -> Optional[dict]:
+    """Parse one ``file_data_start`` header line; None when malformed."""
+    try:
+        frame = decode_frame(raw)
+    except PromptError:
+        return None
+    return frame if validate_file_data_start(frame) else None
 
 
 def parse_file_get(raw: bytes) -> Optional[tuple[str, int]]:
@@ -1874,6 +1924,8 @@ class ChannelServer:
             available.discard("commands")
         if self.session_delete_handler is None:
             available.discard("session-delete")
+        if self.file_offer_provider is None:
+            available.discard("file-transfer-binary")
         return [feature for feature in SERVER_FEATURES if feature in available]
 
     @property
@@ -2135,8 +2187,22 @@ class ChannelServer:
             },
         )
 
+    async def _write_download(self, writer: Any, payload: bytes) -> bool:
+        """Write download bytes, aborting after FILE_DOWNLOAD_IDLE_TIMEOUT."""
+        try:
+            writer.write(payload)
+            await asyncio.wait_for(writer.drain(), FILE_DOWNLOAD_IDLE_TIMEOUT)
+        except (ConnectionError, OSError, TimeoutError):
+            return False
+        return True
+
     async def _serve_file(
-        self, writer: Any, client_key: str, file_id: str, offset: int
+        self,
+        writer: Any,
+        client_key: str,
+        file_id: str,
+        offset: int,
+        binary: bool = False,
     ) -> None:
         """Stream one offered file on a dedicated connection."""
         provider = self.file_offer_provider
@@ -2164,9 +2230,28 @@ class ChannelServer:
         except OSError:
             await self._send(writer, error_frame(ERR_FILE_UNAVAILABLE))
             return
+        payload_started = False
         try:
             remaining = size - offset
             handle.seek(offset)
+            if binary:
+                header = file_data_start_frame(file_id, offset, size)
+                if header is None:
+                    await self._send(writer, error_frame(ERR_FILE_UNAVAILABLE))
+                    return
+                if not await self._write_download(writer, encode_frame(header)):
+                    return
+                payload_started = True
+                while remaining > 0:
+                    chunk = await asyncio.to_thread(
+                        handle.read, min(FILE_BINARY_CHUNK_BYTES, remaining)
+                    )
+                    if not chunk:
+                        return  # short EOF: client resumes by offset
+                    if not await self._write_download(writer, chunk):
+                        return
+                    remaining -= len(chunk)
+                return
             position = offset
             while remaining > 0:
                 chunk = await asyncio.to_thread(
@@ -2183,12 +2268,13 @@ class ChannelServer:
                     "data": encoded,
                     "eof": len(chunk) == remaining,
                 }
-                if not await self._send(writer, frame):
+                if not await self._write_download(writer, encode_frame(frame)):
                     return
                 position += len(chunk)
                 remaining -= len(chunk)
         except OSError:
-            await self._send(writer, error_frame(ERR_FILE_UNAVAILABLE))
+            if not payload_started:
+                await self._send(writer, error_frame(ERR_FILE_UNAVAILABLE))
         finally:
             handle.close()
 
@@ -2285,13 +2371,14 @@ class ChannelServer:
                     return None
                 file_get = parse_file_get(raw)
                 if file_get is not None:
-                    if "file-transfer" not in negotiated:
+                    binary = "file-transfer-binary" in negotiated
+                    if "file-transfer" not in negotiated and not binary:
                         await self._send(
                             writer, error_frame(ERR_FILE_UNAVAILABLE)
                         )
                         return None
                     await self._serve_file(
-                        writer, client_key, file_get[0], file_get[1]
+                        writer, client_key, file_get[0], file_get[1], binary=binary
                     )
                     return None
                 return parse_prompt(raw)

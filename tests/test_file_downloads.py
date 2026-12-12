@@ -16,6 +16,7 @@ from helpers import (
     free_port,
     open_client,
     public_key_hex,
+    read_frame,
     read_json,
     write_frame,
 )
@@ -184,6 +185,274 @@ async def test_download_full_and_resumed_offset(tmp_path, client_key):
         assert resumed == content[6:]
         assert resumed_frames[0]["offset"] == 6
     finally:
+        await server.stop()
+
+
+def test_file_data_start_builder_validator_round_trip():
+    frame = transport.file_data_start_frame("file-1", 6, 11)
+    assert frame == {
+        "type": "file_data_start",
+        "file_id": "file-1",
+        "offset": 6,
+        "size": 11,
+        "remaining": 5,
+    }
+    assert transport.validate_file_data_start(frame) is True
+    raw = transport.encode_frame(frame)
+    assert transport.parse_file_data_start(raw) == frame
+    assert len(raw) <= transport.MAX_FRAME_BYTES
+    for bad in [
+        {**frame, "remaining": 4},
+        {**frame, "remaining": 6},
+        {**frame, "offset": 11},
+        {**frame, "offset": 12, "remaining": -1},
+        {**frame, "offset": -1},
+        {**frame, "offset": "6"},
+        {**frame, "size": 0},
+        {**frame, "size": transport.MAX_FILE_OFFER_BYTES + 1},
+        {**frame, "file_id": "../x"},
+        {**frame, "type": "file_data"},
+        {key: value for key, value in frame.items() if key != "remaining"},
+    ]:
+        assert transport.validate_file_data_start(bad) is False
+    assert transport.file_data_start_frame("file-1", 11, 11) is None
+    assert transport.file_data_start_frame("file-1", -1, 11) is None
+    assert transport.file_data_start_frame("../x", 0, 11) is None
+    assert transport.parse_file_data_start(b"not json") is None
+
+
+def _binary_server(tmp_path, client_key, content: bytes):
+    path = tmp_path / "blob.bin"
+    path.write_bytes(content)
+    offers = {
+        (public_key_hex(client_key), "file-1"): SimpleNamespace(
+            path=path,
+            name="blob.bin",
+            mime="application/octet-stream",
+            size=len(content),
+            sha256=hashlib.sha256(content).hexdigest(),
+        )
+    }
+    server = transport.ChannelServer(
+        config(tmp_path), allowlist(tmp_path, public_key_hex(client_key))
+    )
+    server.file_offer_provider = lambda key, file_id: offers.get((key, file_id))
+    return server
+
+
+async def _binary_get(server, client_key, file_id: str, offset: int, features):
+    reader, writer, nonce = await open_client(server.port)
+    await write_frame(
+        writer, {**hello_frame(client_key, nonce), "features": features}
+    )
+    reply = await read_json(reader)
+    await write_frame(
+        writer, {"type": "file_get", "file_id": file_id, "offset": offset}
+    )
+    return reader, writer, reply
+
+
+async def test_binary_advertised_only_while_serving_available(tmp_path):
+    server = transport.ChannelServer(config(tmp_path), allowlist(tmp_path))
+    assert "file-transfer" in server.advertised_features()
+    assert "file-transfer-binary" not in server.advertised_features()
+    server.file_offer_provider = lambda key, file_id: None
+    assert "file-transfer-binary" in server.advertised_features()
+
+
+async def test_binary_download_full_resume_and_raw_payload(tmp_path, client_key):
+    content = bytes(range(256)) * 2400  # 600 KiB, spans header/payload chunks
+    server = _binary_server(tmp_path, client_key, content)
+    await server.start()
+    try:
+        reader, writer, reply = await _binary_get(
+            server, client_key, "file-1", 0,
+            ["file-transfer", "file-transfer-binary"],
+        )
+        assert "file-transfer-binary" in reply["features"]
+        raw_header = await read_frame(reader)
+        header = transport.parse_file_data_start(raw_header)
+        assert header == {
+            "type": "file_data_start",
+            "file_id": "file-1",
+            "offset": 0,
+            "size": len(content),
+            "remaining": len(content),
+        }
+        payload = await reader.readexactly(len(content))
+        assert payload == content
+        assert await reader.read(1) == b""
+        writer.close()
+        await writer.wait_closed()
+
+        reader, writer, _ = await _binary_get(
+            server, client_key, "file-1", 1000,
+            ["file-transfer", "file-transfer-binary"],
+        )
+        header = transport.parse_file_data_start(await read_frame(reader))
+        assert header["offset"] == 1000
+        assert header["remaining"] == len(content) - 1000
+        assert await reader.readexactly(header["remaining"]) == content[1000:]
+        writer.close()
+        await writer.wait_closed()
+    finally:
+        await server.stop()
+
+
+async def test_binary_refusals_are_pre_payload_text_errors(tmp_path, client_key):
+    content = b"hello world"
+    server = _binary_server(tmp_path, client_key, content)
+    await server.start()
+    features = ["file-transfer", "file-transfer-binary"]
+    try:
+        for file_id, offset in [("missing", 0), ("file-1", 11), ("file-1", 99)]:
+            reader, writer, _ = await _binary_get(
+                server, client_key, file_id, offset, features
+            )
+            reply = await read_json(reader)
+            assert reply == {
+                "type": "error",
+                "message": transport.ERR_FILE_UNAVAILABLE,
+            }
+            assert await reader.read(1) == b""
+            writer.close()
+            await writer.wait_closed()
+    finally:
+        await server.stop()
+
+
+async def test_binary_other_clients_offer_is_refused(tmp_path, client_key):
+    path = tmp_path / "blob.bin"
+    path.write_bytes(b"hello world")
+    # Offer is scoped to a different client public key than the requester's.
+    offers = {
+        ("cd" * 32, "file-1"): SimpleNamespace(
+            path=path, name="blob.bin", mime="application/octet-stream",
+            size=11, sha256=None,
+        )
+    }
+    server = transport.ChannelServer(
+        config(tmp_path), allowlist(tmp_path, public_key_hex(client_key))
+    )
+    server.file_offer_provider = lambda key, file_id: offers.get((key, file_id))
+    await server.start()
+    try:
+        reader, writer, _ = await _binary_get(
+            server, client_key, "file-1", 0,
+            ["file-transfer", "file-transfer-binary"],
+        )
+        reply = await read_json(reader)
+        assert reply == {
+            "type": "error",
+            "message": transport.ERR_FILE_UNAVAILABLE,
+        }
+        assert await reader.read(1) == b""
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await server.stop()
+
+
+async def test_text_fallback_when_server_did_not_advertise_binary(
+    tmp_path, client_key
+):
+    content = b"hello world"
+    server = _binary_server(tmp_path, client_key, content)
+    advertised = [f for f in server.advertised_features() if f != "file-transfer-binary"]
+    server.advertised_features = lambda: list(advertised)  # old server
+    await server.start()
+    try:
+        reader, writer, reply = await _binary_get(
+            server, client_key, "file-1", 0,
+            ["file-transfer", "file-transfer-binary"],
+        )
+        assert "file-transfer-binary" not in reply["features"]
+        frame = await read_json(reader)
+        assert frame["type"] == "file_data"
+        assert base64.b64decode(frame["data"]) == content
+        assert frame["eof"] is True
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await server.stop()
+
+
+async def test_stalled_binary_write_is_cut_by_idle_timeout(tmp_path, monkeypatch):
+    import asyncio
+    import time
+
+    content = b"x" * (transport.FILE_BINARY_CHUNK_BYTES * 4)
+    path = tmp_path / "blob.bin"
+    path.write_bytes(content)
+    server = transport.ChannelServer(config(tmp_path), allowlist(tmp_path))
+    server.file_offer_provider = lambda key, file_id: SimpleNamespace(
+        path=path, name="blob.bin", mime="application/octet-stream",
+        size=len(content), sha256=None,
+    )
+    monkeypatch.setattr(transport, "FILE_DOWNLOAD_IDLE_TIMEOUT", 0.2)
+
+    class StallWriter:
+        def __init__(self):
+            self.data = bytearray()
+            self.drains = 0
+
+        def write(self, payload):
+            self.data.extend(payload)
+
+        async def drain(self):
+            self.drains += 1
+            if self.drains > 1:
+                await asyncio.sleep(60)
+
+    writer = StallWriter()
+    start = time.monotonic()
+    await server._serve_file(writer, "ab" * 32, "file-1", 0, binary=True)
+    elapsed = time.monotonic() - start
+    assert elapsed < 5
+    header_line = bytes(writer.data).split(b"\n", 1)[0]
+    assert header_line.startswith(b'{"type":"file_data_start"')
+    assert b"file_unavailable" not in bytes(writer.data)
+
+
+async def test_stalled_loopback_reader_is_cut_and_download_resumes(
+    tmp_path, client_key, monkeypatch
+):
+    import asyncio
+
+    block = bytes(range(256)) * 4096  # 1 MiB
+    content = block * 32  # 32 MiB, exceeds loopback socket buffers
+    server = _binary_server(tmp_path, client_key, content)
+    monkeypatch.setattr(transport, "FILE_DOWNLOAD_IDLE_TIMEOUT", 0.3)
+    await server.start()
+    features = ["file-transfer", "file-transfer-binary"]
+    try:
+        reader, writer, _ = await _binary_get(
+            server, client_key, "file-1", 0, features
+        )
+        header = transport.parse_file_data_start(await read_frame(reader))
+        assert header["remaining"] == len(content)
+        received = bytearray()
+        # Stop reading briefly so the server blocks and idles out,
+        # then drain whatever arrived before the close.
+        await asyncio.sleep(1.5)
+        while True:
+            chunk = await asyncio.wait_for(reader.read(256 * 1024), timeout=10)
+            if not chunk:
+                break
+            received.extend(chunk)
+        writer.close()
+        await writer.wait_closed()
+        assert 0 < len(received) < len(content)
+
+        reader, writer, _ = await _binary_get(
+            server, client_key, "file-1", len(received), features
+        )
+        header = transport.parse_file_data_start(await read_frame(reader))
+        suffix = await reader.readexactly(header["remaining"])
+        assert bytes(received) + suffix == content
+    finally:
+        writer.close()
+        await writer.wait_closed()
         await server.stop()
 
 

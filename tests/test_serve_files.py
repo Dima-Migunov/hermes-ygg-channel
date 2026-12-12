@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -87,6 +88,46 @@ async def test_serve_files_rejects_traversal_absolute_and_symlinks(root):
         result = json.loads(await handler({"paths": paths}, session_id="s"))
         assert result == {"ok": False, "error": "invalid_paths" if not paths or len(paths) > 10 else "invalid_path"}
     assert service.session.refs == []
+
+
+def test_streamed_sha256_matches_hashlib_over_many_chunks(tmp_path):
+    path = tmp_path / "big.bin"
+    block = bytes(range(256)) * 64  # 16 KiB
+    with path.open("wb") as handle:
+        for _ in range(320):  # 5 MiB, many hash chunks
+            handle.write(block)
+    expected = hashlib.sha256(block * 320).hexdigest()
+    assert files._sha256_file(path) == expected
+
+
+async def test_offer_above_old_hash_gate_carries_digest_streamed(root, tmp_path):
+    import hashlib as _hashlib
+    import tracemalloc
+
+    big = root / "big.bin"
+    size = 512 * 1024 * 1024 + 1
+    with big.open("wb") as handle:
+        handle.truncate(size)
+    expected_digest = _hashlib.sha256()
+    with big.open("rb") as handle:
+        while chunk := handle.read(4 * 1024 * 1024):
+            expected_digest.update(chunk)
+
+    service = Service()
+    ctx = Context()
+    files.register_serve_files(ctx, service, root)
+    handler = ctx.tools[0]["handler"]
+    tracemalloc.start()
+    try:
+        result = json.loads(await handler({"paths": ["big.bin"]}, session_id="s"))
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert result["ok"] is True
+    digest = service.session.refs[0][4]
+    assert digest == expected_digest.hexdigest()
+    assert len(digest) == 64
+    assert peak < 64 * 1024 * 1024
 
 
 def test_configured_root_must_be_a_directory(tmp_path, monkeypatch):
