@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -31,8 +33,29 @@ CHUNK = 64 * 1024
 
 
 def upstream_digests() -> dict[str, str]:
-    with urllib.request.urlopen(UPSTREAM_API, timeout=60) as response:
-        payload = json.load(response)
+    """Published digests for the pinned release, or {} when the check is down.
+
+    The cross-check is a nice-to-have: every download is verified against the
+    pin table in ``sidecar/install.py`` anyway. A rate-limited or unreachable
+    API must not cost the release its assets, so any failure here degrades to
+    a warning instead of aborting the fetch.
+    """
+    request = urllib.request.Request(
+        UPSTREAM_API, headers={"Accept": "application/vnd.github+json"}
+    )
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token:
+        request.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            payload = json.load(response)
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        print(
+            "warning: the upstream digest cross-check is unavailable "
+            f"({exc}); the downloads are still verified against the pin table",
+            file=sys.stderr,
+        )
+        return {}
     digests: dict[str, str] = {}
     for asset in payload.get("assets", []):
         digest = (asset.get("digest") or "").removeprefix("sha256:")
