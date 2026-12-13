@@ -156,3 +156,25 @@ def test_pin_table_version_and_digests_are_recorded():
         assert len(asset.sha256) == 64
         expected = f"{install.RELEASE_BASE}/v{install.plugin_version()}/{asset.name}"
         assert asset.url == expected
+
+
+def test_second_ensure_binary_trusts_the_install_stamp(tmp_path, monkeypatch):
+    digest = hashlib.sha256(PAYLOAD).hexdigest()
+    config = config_for(tmp_path / "state")
+    with asset_server() as base:
+        use_stub(monkeypatch, base, digest)
+        first, source = install.ensure_binary(
+            config, platform_name="linux", machine="x86_64"
+        )
+    assert source == "download"
+
+    def forbidden_hash(*args, **kwargs):
+        raise AssertionError("the asset body must not be re-read")
+
+    monkeypatch.setattr(install, "sha256_file", forbidden_hash)
+    second, source = install.ensure_binary(
+        config, platform_name="linux", machine="x86_64"
+    )
+
+    assert source == "installed"
+    assert second == first

@@ -187,6 +187,74 @@ async def test_unknown_feature_alone_negotiates_nothing(tmp_path, client_key):
     assert seen == [frozenset()]
 
 
+async def test_hello_lists_every_feature_while_file_serving_is_available(
+    tmp_path, client_key
+):
+    async def catalog(client_key, session_id):
+        return []
+
+    async def provider(client_key, session_id):
+        return None
+
+    async def delete(key, session_id):
+        return True
+
+    server = transport.ChannelServer(
+        config(tmp_path), allowlist(tmp_path, public_key_hex(client_key))
+    )
+    server.command_catalog_provider = catalog
+    server.model_catalog_provider = provider
+    server.session_delete_handler = delete
+    server.file_offer_provider = lambda key, file_id: None
+    await server.start()
+    try:
+        reader, writer, nonce = await open_client(server.port)
+        reply = await authenticate(reader, writer, client_key, nonce)
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await server.stop()
+
+    assert set(reply["features"]) == FULL | {"file-transfer-binary"}
+
+
+async def test_recognized_feature_missing_from_the_server_stays_inactive(
+    tmp_path, client_key
+):
+    seen: list[frozenset[str]] = []
+
+    async def handler(prompt, session, key):
+        seen.append(session.negotiated_features)
+        await session.finish()
+
+    server = transport.ChannelServer(
+        config(tmp_path),
+        allowlist(tmp_path, public_key_hex(client_key)),
+        handler,
+    )
+    await server.start()
+    try:
+        reader, writer = await asyncio_open(server.port)
+        challenge = await read_json(reader)
+        await write_frame(
+            writer,
+            {
+                **hello_frame(client_key, challenge["nonce"]),
+                "features": ["models", "commands", "session-delete", "attachments"],
+            },
+        )
+        reply = await read_json(reader)
+        await write_frame(writer, {"type": "prompt", "text": "hello"})
+        await read_until_terminal(reader)
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await server.stop()
+
+    assert "session-delete" not in reply["features"]
+    assert seen == [frozenset({"attachments"})]
+
+
 async def asyncio_open(port: int):
     import asyncio
 

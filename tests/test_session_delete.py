@@ -94,6 +94,27 @@ async def test_deleted_and_absent_are_both_reported(tmp_path, client_key):
         await server.stop()
 
 
+async def test_absent_session_reports_deleted_false(tmp_path, client_key):
+    async def handler(key, session_id):
+        return False
+
+    server = transport.ChannelServer(
+        config(tmp_path), allowlist(tmp_path, public_key_hex(client_key))
+    )
+    server.session_delete_handler = handler
+    await server.start()
+    try:
+        reply = await _delete(server, client_key)
+    finally:
+        await server.stop()
+
+    assert reply == {
+        "type": "delete_session",
+        "session_id": "s1",
+        "deleted": False,
+    }
+
+
 async def test_busy_session_is_refused(tmp_path, client_key):
     active = asyncio.Event()
 

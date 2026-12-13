@@ -43,9 +43,20 @@ try:
 except ImportError:
     import files
 
+try:
+    from . import results
+except ImportError:
+    import results
+
+try:
+    from .tools_names import PLATFORM_NAME, UI_TOOL_NAMES, base_tool_name
+except ImportError:
+    from tools_names import PLATFORM_NAME, UI_TOOL_NAMES, base_tool_name
+
+_base_tool_name = base_tool_name
+
 logger = logging.getLogger(__name__)
 
-PLATFORM_NAME = "ygg"
 PLATFORM_LABEL = "Yggdrasil Channel"
 PLATFORM_HINT = (
     "Clients reach this node over the public Yggdrasil network with a dial "
@@ -64,18 +75,6 @@ TOOL_ARG_UI_STRING_MAX = 200 * 1024
 TOOL_ARG_UI_KEYS_MAX = 256
 TOOL_ARG_UI_ITEMS_MAX = 256
 TOOL_ARG_UI_DEPTH_MAX = 16
-UI_TOOL_NAMES = frozenset({"present", "prompt_user", "render_spec"})
-TOOL_PREFIX = "ygg_"
-OWNED_TOOL_NAMES = frozenset((*UI_TOOL_NAMES, "serve_files"))
-
-
-def _base_tool_name(name: str) -> str:
-    """Map a prefixed registration name back to the wire/tool mode name."""
-    if isinstance(name, str) and name.startswith(TOOL_PREFIX):
-        candidate = name[len(TOOL_PREFIX):]
-        if candidate in OWNED_TOOL_NAMES:
-            return candidate
-    return name
 TOOL_MATCH_PREFIX = 24
 TOOL_MATCH_MIN = 8
 TOOL_ANNOUNCED_MAX = 256
@@ -429,11 +428,13 @@ def _argument_strings(value: Any, depth: int = 0) -> list[str]:
     return []
 
 
-def _line_matches_arguments(line: str, arguments: Mapping) -> bool:
+def _line_matches_arguments(
+    line: str, arguments: Mapping, strings: Optional[list[str]] = None
+) -> bool:
     normalized_line = _oneline_text(line)
     if not normalized_line:
         return False
-    for value in _argument_strings(arguments):
+    for value in strings if strings is not None else _argument_strings(arguments):
         normalized = _oneline_text(value)
         if len(normalized) < TOOL_MATCH_MIN:
             continue
@@ -550,7 +551,9 @@ def _file_selector_matches(
     return False
 
 
-def _line_matches_record(line: str, record: Mapping) -> bool:
+def _line_matches_record(
+    line: str, record: Mapping, strings: Optional[list[str]] = None
+) -> bool:
     name = record.get("name")
     arguments = record.get("arguments")
     if not isinstance(name, str) or not isinstance(arguments, Mapping):
@@ -578,13 +581,13 @@ def _line_matches_record(line: str, record: Mapping) -> bool:
                 name, arguments, selector
             )
         if name == "web_extract":
-            return _line_matches_arguments(line, arguments)
+            return _line_matches_arguments(line, arguments, strings)
         return False
     if name in _FILE_TOOL_NAMES:
         return False
     if name == "present":
         return _PRESENT_PROGRESS_RE.search(text) is not None
-    return _line_matches_arguments(line, arguments)
+    return _line_matches_arguments(line, arguments, strings)
 
 
 def _tool_call_key(record: Mapping) -> str:
@@ -711,7 +714,7 @@ def collect_tool_frames(
         if agent is not None
         else []
     )
-    records: list[dict] = []
+    candidates: list[tuple[dict, str, list[str]]] = []
     seen_keys: set[str] = set()
     seen_content: set[str] = set()
     for record in (*pending_records, *history_records):
@@ -724,18 +727,16 @@ def collect_tool_frames(
         seen_keys.add(key)
         if content_key:
             seen_content.add(content_key)
-        records.append(record)
+        candidates.append(
+            (record, key, _argument_strings(record.get("arguments")))
+        )
     frames: list[dict] = []
     for line in lines:
-        candidates = [
-            (record, key)
-            for record, key in ((record, _tool_call_key(record)) for record in records)
-            if not service.tool_announced(session.chat_id, key)
-        ]
         matches = [
             (record, key)
-            for record, key in candidates
-            if _line_matches_record(line, record)
+            for record, key, strings in candidates
+            if not service.tool_announced(session.chat_id, key)
+            and _line_matches_record(line, record, strings)
         ]
         if len(matches) != 1:
             continue
@@ -790,37 +791,6 @@ async def collect_response_metadata(
     if identity:
         metadata.update(identity)
     return metadata
-
-
-_FALLBACK_COMMANDS = (
-    (
-        "ygg_info",
-        "ygg-info",
-        "Show the Yggdrasil address, ticket, status, and allowlist size",
-        "",
-    ),
-    (
-        "ygg_allow",
-        "ygg-allow",
-        "Authorize a client public key: /ygg_allow <public-key>",
-        "<public-key>",
-    ),
-    (
-        "ygg_revoke",
-        "ygg-revoke",
-        "Revoke a client public key: /ygg_revoke <public-key>",
-        "<public-key>",
-    ),
-)
-
-
-def _fallback_plugin_commands() -> dict[str, dict]:
-    entries: dict[str, dict] = {}
-    for name, alias, description, args_hint in _FALLBACK_COMMANDS:
-        meta = {"description": description, "args_hint": args_hint}
-        entries[name] = meta
-        entries[alias] = meta
-    return entries
 
 
 def _normalize_command_name(name: str) -> str:
@@ -957,7 +927,12 @@ def build_command_catalog(client_key: str = "", session_id: str = "") -> list[di
     return catalog
 
 
+def _plugin_command_alias(name: str) -> str:
+    return name.replace("_", "-")
+
+
 def _fallback_command_catalog() -> list[dict]:
+    """The plugin's own commands, used when Hermes exposes no registry."""
     return [
         {
             "name": name,
@@ -965,11 +940,51 @@ def _fallback_command_catalog() -> list[dict]:
             "category": "Plugins",
             "args_hint": args_hint,
             "argument_mode": "text" if args_hint else None,
-            "aliases": [alias],
+            "aliases": [_plugin_command_alias(name)],
             "subcommands": [],
         }
-        for name, alias, description, args_hint in _FALLBACK_COMMANDS
+        for name, description, args_hint, _handler in _PLUGIN_COMMANDS
     ]
+
+
+def _fallback_plugin_commands() -> dict[str, dict]:
+    entries: dict[str, dict] = {}
+    for entry in _fallback_command_catalog():
+        meta = {
+            "description": entry["description"],
+            "args_hint": entry["args_hint"],
+        }
+        entries[entry["name"]] = meta
+        for alias in entry["aliases"]:
+            entries[alias] = meta
+    return entries
+
+
+class UiState:
+    """One owner for the UI bookkeeping a connection creates.
+
+    Holds the announced tool keys, the parsed history cache, the discoverable
+    live sessions, and the pending interactive calls, behind one lock and one
+    release point so a disconnect cannot leave a key behind.
+    """
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.announced: dict[str, set[str]] = {}
+        self.history: dict[str, tuple[list, tuple, list[dict]]] = {}
+        self.sessions: dict[str, transport.StreamSession] = {}
+        self.pending: dict[tuple, Any] = {}
+
+    def release(self, chat_id: str) -> None:
+        with self.lock:
+            self.announced.pop(chat_id, None)
+            self.history.pop(chat_id, None)
+
+    def clear_sessions(self) -> list[transport.StreamSession]:
+        with self.lock:
+            sessions = list({id(session): session for session in self.sessions.values()}.values())
+            self.sessions.clear()
+            return sessions
 
 
 class ChannelService:
@@ -990,14 +1005,9 @@ class ChannelService:
         self.router = ResponseRouter()
         self._manager_factory = manager_factory
         self._lock = asyncio.Lock()
-        self._announced_tools: dict[str, set[str]] = {}
+        self.ui = UiState()
         self._pending_tools: dict[str, deque] = {}
         self._pending_lock = threading.Lock()
-        self._history_cache: dict[str, tuple[list, tuple, list[dict]]] = {}
-        self._ui_state_lock = threading.Lock()
-        self._ui_sessions: dict[str, transport.StreamSession] = {}
-        self._pending_ui: dict[tuple, Any] = {}
-        self._pending_ui_lock = threading.Lock()
         self.file_offers = files.FileOffers()
 
     @classmethod
@@ -1006,10 +1016,13 @@ class ChannelService:
             cls._instance = cls()
         return cls._instance
 
+    @classmethod
+    def reset_for_tests(cls) -> None:
+        """Drop the singleton between tests; ``get()`` stays the Hermes entry."""
+        cls._instance = None
+
     def release_tool_tracking(self, chat_id: str) -> None:
-        with self._ui_state_lock:
-            self._announced_tools.pop(chat_id, None)
-        self._history_cache.pop(chat_id, None)
+        self.ui.release(chat_id)
 
     def history_tool_calls(self, chat_id: str, messages: list) -> list[dict]:
         """Return parsed tool calls, re-parsing only when the history changed."""
@@ -1020,19 +1033,21 @@ class ChannelService:
             len(calls) if isinstance(calls, (list, tuple)) else 0,
             id(last),
         )
-        cached = self._history_cache.get(chat_id)
+        with self.ui.lock:
+            cached = self.ui.history.get(chat_id)
         if cached is not None and cached[0] is messages and cached[1] == signature:
             return cached[2]
         records = _recent_tool_calls(messages)
-        self._history_cache[chat_id] = (messages, signature, records)
+        with self.ui.lock:
+            self.ui.history[chat_id] = (messages, signature, records)
         return records
 
     def mark_tool_announced(self, chat_id: str, key: str) -> bool:
         """Return True the first time ``key`` is seen for this stream."""
         if not key:
             return False
-        with self._ui_state_lock:
-            announced = self._announced_tools.setdefault(chat_id, set())
+        with self.ui.lock:
+            announced = self.ui.announced.setdefault(chat_id, set())
             if key in announced:
                 return False
             if len(announced) >= TOOL_ANNOUNCED_MAX:
@@ -1041,8 +1056,8 @@ class ChannelService:
             return True
 
     def tool_announced(self, chat_id: str, key: str) -> bool:
-        with self._ui_state_lock:
-            return key in self._announced_tools.get(chat_id, ())
+        with self.ui.lock:
+            return key in self.ui.announced.get(chat_id, ())
 
     def remember_tool_call(
         self, session_id: str, tool_call_id: str, name: str, arguments: Any
@@ -1121,34 +1136,34 @@ class ChannelService:
         self, session: transport.StreamSession, session_id: str = ""
     ) -> None:
         """Make the active stream discoverable by its stream and Hermes ids."""
-        with self._ui_state_lock:
-            self._ui_sessions[session.chat_id] = session
+        with self.ui.lock:
+            self.ui.sessions[session.chat_id] = session
             if isinstance(session_id, str) and session_id:
-                self._ui_sessions[session_id] = session
+                self.ui.sessions[session_id] = session
 
     def unbind_ui_session(self, session: transport.StreamSession) -> None:
-        with self._ui_state_lock:
-            for key, current in list(self._ui_sessions.items()):
+        with self.ui.lock:
+            for key, current in list(self.ui.sessions.items()):
                 if current is session:
-                    self._ui_sessions.pop(key, None)
+                    self.ui.sessions.pop(key, None)
 
     def find_ui_session(
         self, session_id: str
     ) -> Optional[transport.StreamSession]:
         if not isinstance(session_id, str) or not session_id:
             return None
-        with self._ui_state_lock:
-            session = self._ui_sessions.get(session_id)
+        with self.ui.lock:
+            session = self.ui.sessions.get(session_id)
         if session is not None:
             return session
         if self.server is not None:
             session = self.server.session_for(session_id)
             if session is not None:
                 return session
-        with self._ui_state_lock:
+        with self.ui.lock:
             live = {
                 id(candidate): candidate
-                for candidate in self._ui_sessions.values()
+                for candidate in self.ui.sessions.values()
                 if not candidate.terminal and not candidate.cancelled
             }
         return next(iter(live.values())) if len(live) == 1 else None
@@ -1173,10 +1188,10 @@ class ChannelService:
         return None
 
     def ui_call_count(self, session: transport.StreamSession) -> int:
-        with self._pending_ui_lock:
+        with self.ui.lock:
             return sum(
                 1
-                for pending in self._pending_ui.values()
+                for pending in self.ui.pending.values()
                 if pending.session is session
             )
 
@@ -1204,8 +1219,8 @@ class ChannelService:
             future=concurrent.futures.Future(),
         )
         key = (id(session), pending.request_id, tool_call_id)
-        with self._pending_ui_lock:
-            self._pending_ui[key] = pending
+        with self.ui.lock:
+            self.ui.pending[key] = pending
         return pending
 
     async def _ui_emit(
@@ -1229,16 +1244,16 @@ class ChannelService:
             frame.get("request_id"),
             frame.get("tool_call_id"),
         )
-        with self._pending_ui_lock:
-            pending = self._pending_ui.get(key)
+        with self.ui.lock:
+            pending = self.ui.pending.get(key)
             if pending is None or pending.session is not session:
                 return False
             if pending.response_type != frame.get("response_type"):
                 return False
             if pending.future.done():
-                self._pending_ui.pop(key, None)
+                self.ui.pending.pop(key, None)
                 return False
-            self._pending_ui.pop(key, None)
+            self.ui.pending.pop(key, None)
         pending.future.set_result(frame.get("payload"))
         if not session.terminal:
             asyncio.create_task(
@@ -1250,30 +1265,30 @@ class ChannelService:
 
     def finish_ui_call(self, pending: Any, result: Any) -> None:
         key = (id(pending.session), pending.request_id, pending.tool_call_id)
-        with self._pending_ui_lock:
-            self._pending_ui.pop(key, None)
+        with self.ui.lock:
+            self.ui.pending.pop(key, None)
         if not pending.future.done():
             pending.future.set_result(result)
 
     def cancel_session_ui_calls(self, session: transport.StreamSession) -> None:
-        with self._pending_ui_lock:
+        with self.ui.lock:
             keys = [
                 key
-                for key, pending in self._pending_ui.items()
+                for key, pending in self.ui.pending.items()
                 if pending.session is session
             ]
-            pendings = [self._pending_ui.pop(key) for key in keys]
+            pendings = [self.ui.pending.pop(key) for key in keys]
         for pending in pendings:
             if not pending.future.done():
-                pending.future.set_result({"ok": False, "error": "cancelled"})
+                pending.future.set_result(results.failure("cancelled"))
 
     def cancel_all_ui_calls(self) -> None:
-        with self._pending_ui_lock:
-            pendings = list(self._pending_ui.values())
-            self._pending_ui.clear()
+        with self.ui.lock:
+            pendings = list(self.ui.pending.values())
+            self.ui.pending.clear()
         for pending in pendings:
             if not pending.future.done():
-                pending.future.set_result({"ok": False, "error": "cancelled"})
+                pending.future.set_result(results.failure("cancelled"))
 
     def _ui_call_context(
         self, mode: str, arguments: dict, context: dict
@@ -1297,22 +1312,32 @@ class ChannelService:
             return None
         return session, call_id, arguments
 
-    async def present_ui(self, arguments: dict, context: dict) -> None:
-        """Announce one display-only UI call once; never waits."""
+    async def present_ui(self, arguments: dict, context: dict) -> str:
+        """Announce one display-only UI call once; never waits.
+
+        Returns ``""`` when the frame was written, else the existing error code
+        (``no_active_stream`` or ``frame_rejected``) so the tool can report
+        delivery honestly.
+        """
         resolved = self._ui_call_context("present", arguments, context)
         if resolved is None:
-            return
+            return "no_active_stream"
         session, call_id, arguments = resolved
         key = f"id:{call_id}"
         if not self.mark_tool_announced(session.chat_id, key):
-            return
+            return "frame_rejected"
         prepared = _bound_tool_arguments(arguments, "present")
         if prepared is None:
-            return
+            return "frame_rejected"
         bounded, _truncated = prepared
-        await self._ui_emit(
-            session, "emit_tool", call_id, "present", bounded, mode="present"
-        )
+        try:
+            delivered = await self._ui_emit(
+                session, "emit_tool", call_id, "present", bounded, mode="present"
+            )
+        except Exception as exc:
+            logger.debug("ygg present failed: %s", type(exc).__name__)
+            delivered = False
+        return "" if delivered else "frame_rejected"
 
     async def begin_ui_wait(
         self, mode: str, arguments: dict, context: dict
@@ -1320,35 +1345,25 @@ class ChannelService:
         """Announce one interactive call; return the pending call or an error."""
         resolved = self._ui_call_context(mode, arguments, context)
         if resolved is None:
-            return None, json.dumps(
-                {"ok": False, "error": "no_active_stream"}, separators=(",", ":")
-            )
+            return None, results.error("no_active_stream")
         session, call_id, arguments = resolved
         key = f"id:{call_id}"
         if not self.mark_tool_announced(session.chat_id, key):
-            return None, json.dumps(
-                {"ok": False, "error": "duplicate_call"}, separators=(",", ":")
-            )
+            return None, results.error("duplicate_call")
         prepared = _bound_tool_arguments(arguments, mode)
         if prepared is None:
-            return None, json.dumps(
-                {"ok": False, "error": "invalid_arguments"}, separators=(",", ":")
-            )
+            return None, results.error("invalid_arguments")
         bounded, _truncated = prepared
         pending = self.begin_ui_call(
             session, context.get("session_id") or session.chat_id, call_id, mode
         )
         if pending is None:
-            return None, json.dumps(
-                {"ok": False, "error": "too_many_pending"}, separators=(",", ":")
-            )
+            return None, results.error("too_many_pending")
         if not session.register_ui_call(
             pending.request_id, call_id, mode
         ):
             self.finish_ui_call(pending, None)
-            return None, json.dumps(
-                {"ok": False, "error": "frame_rejected"}, separators=(",", ":")
-            )
+            return None, results.error("frame_rejected")
         try:
             announced = await self._ui_emit(
                 session,
@@ -1366,9 +1381,7 @@ class ChannelService:
             announced = waited = False
         if not (announced and waited):
             self.finish_ui_call(pending, None)
-            return None, json.dumps(
-                {"ok": False, "error": "frame_rejected"}, separators=(",", ":")
-            )
+            return None, results.error("frame_rejected")
         return pending, ""
 
     async def await_ui_wait(self, pending: Any) -> str:
@@ -1380,28 +1393,18 @@ class ChannelService:
             )
         except asyncio.TimeoutError:
             self.finish_ui_call(pending, None)
-            return json.dumps(
-                {"ok": False, "error": "timeout"}, separators=(",", ":")
-            )
+            return results.error("timeout")
         except asyncio.CancelledError:
             self.finish_ui_call(pending, None)
             raise
         if not isinstance(payload, dict):
-            return json.dumps(
-                {"ok": False, "error": "cancelled"}, separators=(",", ":")
-            )
+            return results.error("cancelled")
         try:
             encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False)
         except (TypeError, ValueError):
-            return json.dumps(
-                {"ok": False, "error": "invalid_response"},
-                separators=(",", ":"),
-            )
+            return results.error("invalid_response")
         if len(encoded.encode("utf-8")) > TOOL_ARG_UI_MAX_BYTES:
-            return json.dumps(
-                {"ok": False, "error": "response_too_large"},
-                separators=(",", ":"),
-            )
+            return results.error("response_too_large")
         return encoded
 
     async def wait_ui_call(self, mode: str, arguments: dict, context: dict) -> str:
@@ -1459,6 +1462,14 @@ class ChannelService:
     async def stop(self) -> None:
         async with self._lock:
             self.cancel_all_ui_calls()
+            for session in self.ui.clear_sessions():
+                self.cancel_session_ui_calls(session)
+                self.unbind_ui_session(session)
+                self.router.release(session.chat_id)
+                self.release_tool_tracking(session.chat_id)
+            with self._pending_lock:
+                self._pending_tools.clear()
+            self.file_offers.clear()
             server, self.server = self.server, None
             if server is not None:
                 await server.stop()
@@ -1556,6 +1567,30 @@ async def handle_revoke(service: ChannelService, args: str = "") -> str:
     if service.allowlist.check(normalized):
         return f"still authorized: {normalized} ({transport.Allowlist.ENV_VAR})"
     return f"revoked: {normalized}"
+
+
+# One table for the plugin's slash commands: catalog entries, the fallback
+# plugin-command map, and registration all derive from it.
+_PLUGIN_COMMANDS = (
+    (
+        "ygg_info",
+        "Show the Yggdrasil address, ticket, status, and allowlist size",
+        "",
+        handle_info,
+    ),
+    (
+        "ygg_allow",
+        "Authorize a client public key: /ygg_allow <public-key>",
+        "<public-key>",
+        handle_allow,
+    ),
+    (
+        "ygg_revoke",
+        "Revoke a client public key: /ygg_revoke <public-key>",
+        "<public-key>",
+        handle_revoke,
+    ),
+)
 
 
 async def _stage_attachments(
@@ -2118,18 +2153,5 @@ def register(ctx: Any) -> None:
             description=description,
         )
 
-    _register_command(
-        "ygg_info",
-        handle_info,
-        "Show the Yggdrasil address, ticket, status, and allowlist size",
-    )
-    _register_command(
-        "ygg_allow",
-        handle_allow,
-        "Authorize a client public key: /ygg_allow <public-key>",
-    )
-    _register_command(
-        "ygg_revoke",
-        handle_revoke,
-        "Revoke a client public key: /ygg_revoke <public-key>",
-    )
+    for name, description, _args_hint, handler in _PLUGIN_COMMANDS:
+        _register_command(name, handler, description)

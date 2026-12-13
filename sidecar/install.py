@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import hashlib
+import json
 import os
 import platform
 import re
@@ -19,6 +19,11 @@ except ImportError:
     import transport
 
     ChannelConfig = transport.ChannelConfig
+
+try:
+    from ..hashing import sha256_file
+except ImportError:
+    from hashing import sha256_file
 from .errors import SidecarUnavailable
 # Newest published upstream yggstack release. The plugin re-publishes these
 # assets on its own ``v<plugin version>`` release (the version in plugin.yaml,
@@ -106,12 +111,44 @@ def asset_for(
     return ASSETS.get(_platform_key(platform_name, machine))
 
 
-def sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(CHUNK), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+def _stamp_path(destination: Path) -> Path:
+    return destination.with_name(destination.name + ".stamp")
+
+
+def _read_stamp(destination: Path) -> Optional[dict]:
+    try:
+        stamp = json.loads(_stamp_path(destination).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return stamp if isinstance(stamp, dict) else None
+
+
+def _write_stamp(destination: Path, digest: str) -> None:
+    info = destination.stat()
+    payload = {
+        "sha256": digest,
+        "size": info.st_size,
+        "mtime_ns": info.st_mtime_ns,
+    }
+    try:
+        _stamp_path(destination).write_text(json.dumps(payload), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _trusted_install(destination: Path, digest: str) -> bool:
+    """True when the recorded install stamp matches the file's cheap metadata."""
+    stamp = _read_stamp(destination)
+    if stamp is None or stamp.get("sha256") != digest:
+        return False
+    try:
+        info = destination.stat()
+    except OSError:
+        return False
+    return (
+        stamp.get("size") == info.st_size
+        and stamp.get("mtime_ns") == info.st_mtime_ns
+    )
 
 
 def _download(
@@ -123,7 +160,6 @@ def _download(
         dir=str(destination.parent), prefix=".yggstack.", suffix=".tmp"
     )
     temp = Path(temp_name)
-    digest = hashlib.sha256()
     try:
         os.fchmod(fd, 0o700)
         with opener(url, timeout=60) as response:
@@ -133,11 +169,10 @@ def _download(
                     chunk = response.read(CHUNK)
                     if not chunk:
                         break
-                    digest.update(chunk)
                     handle.write(chunk)
                 handle.flush()
                 os.fsync(handle.fileno())
-        if digest.hexdigest() != expected:
+        if sha256_file(temp) != expected:
             raise SidecarUnavailable("download checksum mismatch")
         os.replace(temp, destination)
     except BaseException:
@@ -177,10 +212,15 @@ def ensure_binary(
             f"no pinned yggstack asset for {current[0]}/{current[1]}"
         )
     destination = config.state_dir / "yggstack" / asset.name
-    if destination.is_file() and sha256_file(destination) == asset.sha256:
+    if destination.is_file() and (
+        _trusted_install(destination, asset.sha256)
+        or sha256_file(destination) == asset.sha256
+    ):
         os.chmod(destination, 0o700)
+        _write_stamp(destination, asset.sha256)
         return destination, "installed"
 
     downloader = opener or urllib.request.urlopen
     _download(asset.url, asset.sha256, destination, downloader)
+    _write_stamp(destination, asset.sha256)
     return destination, "download"

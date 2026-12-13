@@ -165,3 +165,119 @@ async def test_stop_is_idempotent_and_clears_the_ticket(tmp_path, stub):
     assert manager.status == "stopped"
     assert manager.ticket is None
     assert manager.info()["status"] == "stopped"
+
+
+async def test_failed_restart_attempt_is_retried(tmp_path, stub):
+    config = make_config(tmp_path, stub)
+    calls = {"count": 0}
+
+    def resolver(config):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            raise SidecarUnavailable("simulated provisioning failure")
+        return stub, "override"
+
+    manager = sidecar_manager.SidecarManager(
+        config,
+        backoff_initial=0.02,
+        backoff_max=0.05,
+        ready_delay=0.02,
+        binary_resolver=resolver,
+    )
+
+    await manager.start()
+    try:
+        manager._proc.terminate()
+        await wait_for(lambda: calls["count"] >= 3, timeout=5)
+        await wait_for(lambda: manager.status == "ready", timeout=5)
+    finally:
+        await manager.stop()
+
+    assert manager.status == "stopped"
+
+
+async def test_flapping_restarts_back_off_to_the_cap(tmp_path, stub):
+    config = make_config(tmp_path, stub)
+    calls = {"count": 0}
+    fail_until = 5
+
+    def resolver(config):
+        calls["count"] += 1
+        if 2 <= calls["count"] < fail_until:
+            raise SidecarUnavailable("simulated provisioning failure")
+        return stub, "override"
+
+    manager = sidecar_manager.SidecarManager(
+        config,
+        backoff_initial=0.02,
+        backoff_max=0.05,
+        ready_delay=0.02,
+        binary_resolver=resolver,
+    )
+
+    await manager.start()
+    try:
+        manager._proc.terminate()
+        await wait_for(lambda: calls["count"] >= fail_until, timeout=10)
+        await wait_for(lambda: manager.status == "ready", timeout=5)
+        assert manager._backoff == manager._backoff_max
+    finally:
+        await manager.stop()
+
+    assert manager.status == "stopped"
+
+
+IDENTITY_STUB = '''#!/usr/bin/env python3
+import json, os, sys, time
+argv = sys.argv[1:]
+counter = os.environ.get("YGG_STUB_COUNTER")
+if "-genconf" in argv:
+    index = 0
+    if counter and os.path.exists(counter):
+        with open(counter) as handle:
+            index = int(handle.read() or "0")
+    if counter:
+        with open(counter, "w") as handle:
+            handle.write(str(index + 1))
+    print(json.dumps({"PrivateKey": format(index + 1, "0128x"),
+                      "Peers": [], "AdminListen": "none"}))
+    sys.exit(0)
+conf = argv[argv.index("-useconffile") + 1]
+with open(conf) as handle:
+    key = json.load(handle)["PrivateKey"]
+if "-address" in argv:
+    print("200:" + key[0:4] + ":" + key[-12:] + "::1")
+    sys.exit(0)
+if "-publickey" in argv:
+    print(key[-64:])
+    sys.exit(0)
+time.sleep(30)
+'''
+
+
+async def test_stop_forgets_the_cached_identity_after_key_regeneration(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("YGG_STUB_COUNTER", str(tmp_path / "genconf-runs"))
+    stub = tmp_path / "yggstack-identity"
+    stub.write_text(IDENTITY_STUB, encoding="utf-8")
+    os.chmod(stub, 0o755)
+    config = make_config(tmp_path, stub)
+    manager = sidecar_manager.SidecarManager(
+        config, backoff_initial=0.01, backoff_max=0.05, ready_delay=0.02
+    )
+
+    await manager.start()
+    first = (manager.address, manager.public_key)
+    await manager.stop()
+
+    (tmp_path / "ygg.key").unlink()
+    await manager.start()
+    try:
+        second = (manager.address, manager.public_key)
+    finally:
+        await manager.stop()
+
+    assert second != first
+    assert second[0] != first[0]
+    assert second[1] != first[1]

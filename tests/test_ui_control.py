@@ -233,3 +233,126 @@ async def test_ui_frame_larger_than_64_kib_is_accepted_when_negotiated(
 
     assert [frame["type"] for frame in frames] == ["done"]
     assert received and received[0]["payload"]["value"].startswith("xxx")
+
+
+async def test_present_task_survives_a_gc_while_the_loop_is_busy(tmp_path):
+    import gc
+
+    import files
+    import gateway_adapter
+    import tools
+
+    service = gateway_adapter.ChannelService(
+        config=config(tmp_path),
+        allowlist=allowlist(tmp_path),
+        manager_factory=lambda cfg: None,
+    )
+    service.file_offers = files.FileOffers()
+    writer = FakeWriter()
+    session = transport.StreamSession(
+        writer,
+        client_key="ab" * 32,
+        session_id="s1",
+        chat_id="ab" * 32 + ":s1",
+        negotiated_features=frozenset({"generative-ui", "ui-control"}),
+    )
+    await session.start()
+    service.bind_ui_session(session, "hermes-1")
+    tools.configure(service)
+
+    busy = asyncio.Event()
+
+    async def block() -> None:
+        await busy.wait()
+
+    blocker = asyncio.create_task(block())
+    try:
+        assert await tools._present(
+            {"content": "hello"},
+            session_id="hermes-1",
+            tool_call_id="call-1",
+        ) == '{"ok":true,"status":"presented"}'
+        gc.collect()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+    finally:
+        busy.set()
+        await blocker
+
+    frames = writer.frames()
+    assert any(frame["type"] == "tool" and frame["mode"] == "present" for frame in frames)
+
+
+async def test_present_reports_no_active_stream(tmp_path):
+    import gateway_adapter
+    import tools
+
+    service = gateway_adapter.ChannelService(
+        config=config(tmp_path),
+        allowlist=allowlist(tmp_path),
+        manager_factory=lambda cfg: None,
+    )
+    tools.configure(service)
+
+    result = await tools._present(
+        {"content": "hello"}, session_id="missing", tool_call_id="call-1"
+    )
+
+    assert result == '{"ok":false,"error":"no_active_stream"}'
+
+
+async def test_present_reports_a_delivered_frame(tmp_path):
+    import gateway_adapter
+    import tools
+
+    service = gateway_adapter.ChannelService(
+        config=config(tmp_path),
+        allowlist=allowlist(tmp_path),
+        manager_factory=lambda cfg: None,
+    )
+    writer = FakeWriter()
+    session = transport.StreamSession(
+        writer,
+        client_key="ab" * 32,
+        session_id="s1",
+        chat_id="ab" * 32 + ":s1",
+        negotiated_features=frozenset({"generative-ui", "ui-control"}),
+    )
+    await session.start()
+    service.bind_ui_session(session, "hermes-1")
+    tools.configure(service)
+
+    result = await tools._present(
+        {"content": "hello"}, session_id="hermes-1", tool_call_id="call-1"
+    )
+
+    assert result == '{"ok":true,"status":"presented"}'
+    assert [frame["type"] for frame in writer.frames()] == ["start", "tool"]
+
+
+async def test_present_reports_a_rejected_frame(tmp_path):
+    import gateway_adapter
+    import tools
+
+    service = gateway_adapter.ChannelService(
+        config=config(tmp_path),
+        allowlist=allowlist(tmp_path),
+        manager_factory=lambda cfg: None,
+    )
+    writer = FakeWriter()
+    session = transport.StreamSession(
+        writer,
+        client_key="ab" * 32,
+        session_id="s1",
+        chat_id="ab" * 32 + ":s1",
+    )
+    await session.start()
+    service.bind_ui_session(session, "hermes-1")
+    tools.configure(service)
+
+    result = await tools._present(
+        {"content": "hello"}, session_id="hermes-1", tool_call_id="call-1"
+    )
+
+    assert result == '{"ok":false,"error":"frame_rejected"}'
+    assert [frame["type"] for frame in writer.frames()] == ["start"]

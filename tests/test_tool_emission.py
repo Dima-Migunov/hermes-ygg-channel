@@ -13,7 +13,7 @@ from helpers import FakeWriter
 
 
 def service(tmp_path) -> gateway_adapter.ChannelService:
-    gateway_adapter.ChannelService._instance = None
+    gateway_adapter.ChannelService.reset_for_tests()
     config = transport.ChannelConfig(state_dir=tmp_path)
     return gateway_adapter.ChannelService(
         config=config,

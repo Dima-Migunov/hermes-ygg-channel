@@ -24,9 +24,9 @@ KEY = "ab" * 32
 
 @pytest.fixture(autouse=True)
 def reset_service():
-    gateway_adapter.ChannelService._instance = None
+    gateway_adapter.ChannelService.reset_for_tests()
     yield
-    gateway_adapter.ChannelService._instance = None
+    gateway_adapter.ChannelService.reset_for_tests()
 
 
 def make_service(tmp_path, *, manager=None) -> gateway_adapter.ChannelService:
@@ -154,7 +154,7 @@ async def test_slow_gateway_turn_ends_with_timeout(tmp_path):
     await session.start()
     await session.run_turn(handler(transport.Prompt("default", "slow"), session, KEY))
 
-    frames = writer_session._writer.frames()
+    frames = writer_session.frames()
     assert [frame["type"] for frame in frames] == ["start", "error"]
     assert frames[-1]["message"] == transport.ERR_TIMEOUT
     assert len(adapter.events) == 1
@@ -189,7 +189,7 @@ async def test_streamed_preview_and_final_edit(tmp_path):
         )
     ).success
 
-    frames = session._writer.frames()
+    frames = session.frames()
     assert [frame["type"] for frame in frames] == [
         "start",
         "delta",
@@ -214,7 +214,7 @@ async def test_fresh_final_send(tmp_path):
     await adapter.send(session.chat_id, "Hel", metadata={"expect_edits": True})
     await adapter.send(session.chat_id, "Hello there", metadata={"notify": True})
 
-    frames = session._writer.frames()
+    frames = session.frames()
     assert [frame["type"] for frame in frames] == ["start", "delta", "delta", "done"]
     assert "".join(
         frame["content"] for frame in frames if frame["type"] == "delta"
@@ -232,7 +232,7 @@ async def test_non_streamed_single_send_is_final(tmp_path):
 
     await adapter.send(session.chat_id, "single answer", metadata={"notify": True})
 
-    frames = session._writer.frames()
+    frames = session.frames()
     assert [frame["type"] for frame in frames] == ["start", "delta", "done"]
     assert frames[1]["content"] == "single answer"
 
@@ -249,7 +249,7 @@ async def test_bare_notice_does_not_finalize_a_normal_turn(tmp_path):
     await adapter.send(session.chat_id, "notice")
     await adapter.send(session.chat_id, "noticeanswer", metadata={"notify": True})
 
-    frames = session._writer.frames()
+    frames = session.frames()
     assert [frame["type"] for frame in frames] == ["start", "delta", "delta", "done"]
     assert "".join(
         frame["content"] for frame in frames if frame["type"] == "delta"
@@ -268,7 +268,7 @@ async def test_slash_prompt_bare_send_finalizes(tmp_path):
 
     await adapter.send(session.chat_id, "command output")
 
-    frames = session._writer.frames()
+    frames = session.frames()
     assert [frame["type"] for frame in frames] == ["start", "delta", "done"]
 
 

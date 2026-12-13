@@ -15,6 +15,7 @@ from helpers import (
     hello_frame,
     free_port,
     open_client,
+    open_file_get,
     public_key_hex,
     read_frame,
     read_json,
@@ -377,41 +378,35 @@ async def test_text_fallback_when_server_did_not_advertise_binary(
         await server.stop()
 
 
-async def test_stalled_binary_write_is_cut_by_idle_timeout(tmp_path, monkeypatch):
+async def test_stalled_binary_write_is_cut_by_idle_timeout(
+    tmp_path, client_key, monkeypatch
+):
     import asyncio
-    import time
 
-    content = b"x" * (transport.FILE_BINARY_CHUNK_BYTES * 4)
-    path = tmp_path / "blob.bin"
-    path.write_bytes(content)
-    server = transport.ChannelServer(config(tmp_path), allowlist(tmp_path))
-    server.file_offer_provider = lambda key, file_id: SimpleNamespace(
-        path=path, name="blob.bin", mime="application/octet-stream",
-        size=len(content), sha256=None,
-    )
+    content = b"x" * (transport.FILE_BINARY_CHUNK_BYTES * 64)  # 16 MiB
+    server = _binary_server(tmp_path, client_key, content)
     monkeypatch.setattr(transport, "FILE_DOWNLOAD_IDLE_TIMEOUT", 0.2)
+    await server.start()
+    try:
+        reader, writer, _reply = await open_file_get(server, client_key, "file-1")
+        header = transport.parse_file_data_start(await read_frame(reader))
+        assert header is not None and header["remaining"] == len(content)
 
-    class StallWriter:
-        def __init__(self):
-            self.data = bytearray()
-            self.drains = 0
+        # Stop reading: the server blocks on drain and the idle timeout cuts it.
+        await asyncio.sleep(1.0)
+        received = bytearray()
+        while True:
+            chunk = await asyncio.wait_for(reader.read(256 * 1024), timeout=5)
+            if not chunk:
+                break
+            received.extend(chunk)
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await server.stop()
 
-        def write(self, payload):
-            self.data.extend(payload)
-
-        async def drain(self):
-            self.drains += 1
-            if self.drains > 1:
-                await asyncio.sleep(60)
-
-    writer = StallWriter()
-    start = time.monotonic()
-    await server._serve_file(writer, "ab" * 32, "file-1", 0, binary=True)
-    elapsed = time.monotonic() - start
-    assert elapsed < 5
-    header_line = bytes(writer.data).split(b"\n", 1)[0]
-    assert header_line.startswith(b'{"type":"file_data_start"')
-    assert b"file_unavailable" not in bytes(writer.data)
+    assert 0 < len(received) < len(content)
+    assert not received.startswith(b'{"type":"error"')
 
 
 async def test_stalled_loopback_reader_is_cut_and_download_resumes(

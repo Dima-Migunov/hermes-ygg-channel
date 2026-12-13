@@ -17,30 +17,23 @@ from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
-PLATFORM_NAME = "ygg"
+try:
+    from .tools_names import PLATFORM_NAME, UI_TOOL_NAMES, registered_tool_name
+except ImportError:
+    from tools_names import PLATFORM_NAME, UI_TOOL_NAMES, registered_tool_name
+
+try:
+    from . import results
+except ImportError:
+    import results
+
 UI_CONTRACT_DIR = Path(__file__).resolve().parent / "ui_contract"
 # This is the renderer's generative-ui contract version, not the wire hello.
 UI_CONTRACT_PROTOCOL = 3
 UI_CONTRACT_SCHEMA = 1
 UI_CONTRACT_VERSION = "1"
 UI_CONTRACT_MAX_BYTES = 512 * 1024
-TOOL_PREFIX = "ygg_"
-UI_TOOL_NAMES = ("present", "prompt_user", "render_spec")
-OWNED_TOOL_NAMES = frozenset((*UI_TOOL_NAMES, "serve_files"))
 _PREFIXED_TOOL_RE = re.compile(r"`([a-z_]+)`")
-
-
-def registered_tool_name(name: str) -> str:
-    """Model-facing name; the wire contract keeps the unprefixed name."""
-    return f"{TOOL_PREFIX}{name}" if name in OWNED_TOOL_NAMES else name
-
-
-def base_tool_name(name: str) -> str:
-    if isinstance(name, str) and name.startswith(TOOL_PREFIX):
-        candidate = name[len(TOOL_PREFIX):]
-        if candidate in OWNED_TOOL_NAMES:
-            return candidate
-    return name
 
 
 def _prefixed_guidance(text: str) -> str:
@@ -143,14 +136,24 @@ def ui_guidance() -> str:
     return _prefixed_guidance(contract["guidance"])
 
 
-def _present(args: dict, **kwargs: Any) -> str:
+# Fire-and-forget present tasks stay referenced until they finish; the loop
+# only keeps a weak reference, so an unreferenced task can be collected.
+_present_tasks: set[asyncio.Task] = set()
+
+
+async def _present(args: dict, **kwargs: Any) -> str:
+    """Announce a display-only UI call and report whether it was delivered."""
+    task = asyncio.ensure_future(_get_service().present_ui(dict(args), kwargs))
+    _present_tasks.add(task)
+    task.add_done_callback(_present_tasks.discard)
     try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        loop = None
-    if loop is not None and isinstance(args, dict):
-        loop.create_task(_get_service().present_ui(dict(args), kwargs))
-    return '{"ok":true,"status":"presented"}'
+        outcome = await task
+    except Exception as exc:
+        logger.debug("ygg present failed: %s", type(exc).__name__)
+        outcome = "frame_rejected"
+    if not outcome:
+        return results.ok(status="presented")
+    return results.error(outcome)
 
 
 async def _prompt_user(args: dict, **kwargs: Any) -> str:
@@ -166,7 +169,7 @@ _HANDLERS = {
     "prompt_user": _prompt_user,
     "render_spec": _render_spec,
 }
-_ASYNC_TOOLS = frozenset({"prompt_user", "render_spec"})
+_ASYNC_TOOLS = frozenset({"present", "prompt_user", "render_spec"})
 
 # Hermes reuses this module but creates a new context when the adapter loads.
 _last_registered_manifest: Any = None

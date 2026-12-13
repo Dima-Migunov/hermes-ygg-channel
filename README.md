@@ -65,6 +65,13 @@ because it silently generates a new identity on every start. The key file is
 private (`0600`) and never overwritten; an empty, unreadable, or malformed key
 stops the sidecar and names the path.
 
+If the sidecar exits unexpectedly, the plugin restarts it with a growing,
+capped delay and keeps retrying — including after a restart attempt that
+fails — for as long as the platform stays connected. The delay only resets
+after the sidecar has stayed `ready` for at least one backoff step, so a
+crashing binary cannot restart in a tight loop. `/ygg_info` keeps showing the
+last failure reason while this happens.
+
 The peer list comes from `HERMES_YGG_PEERS` when set; otherwise from the bundled
 snapshot of [`yggdrasil-network/public-peers`](https://github.com/yggdrasil-network/public-peers).
 The snapshot is a bootstrap aid only: Yggdrasil has no bootstrap nodes, and a
@@ -98,6 +105,19 @@ restart. Mutation commands refuse a file that is a symlink, not owned by the
 current user, or group- or world-writable.
 
 ## Wire protocol (protocol 1)
+
+The implementation lives behind the `transport.py` facade, which re-exports
+every public transport name:
+
+| Module | Contents |
+| --- | --- |
+| `transport.py` | Public facade; re-exports the modules below |
+| `transport_core/frames.py` | Frame codec, bounded builders and validators, protocol constants |
+| `transport_core/auth.py` | Allowlist, challenge and signed hello, per-client quotas |
+| `transport_core/prompts.py` | Prompt, catalog-request and attachment parsing, `LineReader` |
+| `transport_core/stream.py` | `chunk_text` and one `StreamSession` per exchange |
+| `transport_core/config.py` | Environment loading, safe-file helpers, `ChannelConfig` |
+| `transport_core/server.py` | `ChannelServer`, the loopback listener |
 
 Each exchange uses one TCP connection. Frames are UTF-8 JSON objects, one per
 line, encoded compactly and terminated by a single `\n`. A line longer than
@@ -307,8 +327,11 @@ The server answers with one or more `file_data` frames and honors the offset:
 
 Only files offered to that authenticated client are served; ids are scoped to
 the client, offsets must be below the declared size, chunks are at most 36 KiB
-decoded, and a file above 256 GiB is never offered. An unknown, expired, or
-foreign id answers `file_unavailable`. Every offer carries a streamed
+decoded, and a file above 256 GiB is never offered. Each client's live offers
+are bounded independently, so one client finishing or exceeding its offer
+budget never removes another client's offer. Offers expire 15 minutes after
+they are created. An unknown, expired, displaced, or foreign id answers
+`file_unavailable`. Every offer carries a streamed
 SHA-256 `sha256` digest (no size gate); verify the assembled file after
 either mode.
 
@@ -353,7 +376,10 @@ independently.
 | Assistant bytes per turn | `HERMES_YGG_MAX_RESPONSE_BYTES` (4 MiB) |
 | Turn duration | `HERMES_YGG_TURN_TIMEOUT` (600 seconds) |
 
-Rejected hellos consume no prompt quota. When the client disconnects, the
+Exceeding the per-client prompt limit (or the connection limit) answers
+`too_many_connections`; the error code is the same for both bounds, and only
+the per-client case leaves the first stream running. Rejected hellos consume no
+prompt quota. When the client disconnects, the
 session is cancelled and later output for that turn is dropped. A turn that
 exceeds its byte budget ends with a single `response_too_large` terminal error.
 
@@ -397,5 +423,16 @@ python3 -m compileall -q .
 openspec validate --all
 ```
 
-`transport.py` and `sidecar/` never import Hermes. `gateway_adapter.py` holds
-all Hermes integration and imports the gateway only inside `register`.
+`transport.py`, `transport_core/`, `tools_names.py`, `results.py`,
+`hashing.py`, `files.py` and `sidecar/` never import Hermes. `gateway_adapter.py`
+holds all Hermes integration and imports the gateway only inside `register`.
+
+| Module | Contents |
+| --- | --- |
+| `gateway_adapter.py` | Hermes platform adapter, response router, slash commands, `UiState` |
+| `tools.py` | UI tools and the retained `present` task |
+| `tools_names.py` | Platform name, tool prefix, prefix add/strip helpers |
+| `results.py` | Compact `{"ok": ...}` tool-result JSON |
+| `files.py` | `serve_files` tool and the per-client offer registry |
+| `hashing.py` | The single streamed SHA-256 helper |
+| `sidecar/` | Managed `yggstack` download, config, supervision |

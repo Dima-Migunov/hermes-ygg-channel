@@ -123,6 +123,14 @@ def test_bundled_snapshot_is_used_without_an_override(binary, tmp_path):
     assert json.loads(conf_path.read_text())["Peers"] == used
 
 
+def test_invalid_snapshot_peer_is_refused_with_the_file_name(tmp_path):
+    snapshot = tmp_path / "peers.txt"
+    snapshot.write_text("tls://ok.example:443\ngopher://bad.example:1\n")
+
+    with pytest.raises(SidecarError, match="peers.txt"):
+        sidecar_config.snapshot_peers(snapshot)
+
+
 def test_snapshot_has_source_date_and_peer_uris():
     text = sidecar_config.PEERS_PATH.read_text(encoding="utf-8")
 

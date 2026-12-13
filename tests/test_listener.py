@@ -280,3 +280,67 @@ async def test_echo_handler_streams_text(tmp_path, client_key):
 
     assert [frame["type"] for frame in frames] == ["start", "delta", "done"]
     assert frames[1]["content"] == "echo: hello"
+
+
+async def test_half_close_after_the_prompt_still_delivers_the_reply(
+    tmp_path, client_key
+):
+    async def handler(prompt, session, key):
+        del prompt, key
+        await session.append("first")
+        await session.append("second")
+        await session.finish()
+
+    server = transport.ChannelServer(
+        config(tmp_path),
+        allowlist(tmp_path, public_key_hex(client_key)),
+        handler,
+    )
+    await server.start()
+    try:
+        reader, writer, nonce = await open_client(server.port)
+        await write_frame(writer, hello_frame(client_key, nonce))
+        await read_json(reader)
+        await write_frame(writer, {"type": "prompt", "text": "stream please"})
+        writer.write_eof()
+        frames = await read_until_terminal(reader)
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await server.stop()
+
+    assert [frame["type"] for frame in frames] == ["start", "delta", "delta", "done"]
+    assert "".join(
+        frame["content"] for frame in frames if frame["type"] == "delta"
+    ) == "firstsecond"
+
+
+async def test_half_close_with_ui_control_still_delivers_the_reply(
+    tmp_path, client_key
+):
+    async def handler(prompt, session, key):
+        del prompt, key
+        await session.append("answer")
+        await session.finish()
+
+    server = transport.ChannelServer(
+        config(tmp_path),
+        allowlist(tmp_path, public_key_hex(client_key)),
+        handler,
+    )
+    await server.start()
+    try:
+        reader, writer, nonce = await open_client(server.port)
+        await write_frame(
+            writer, {**hello_frame(client_key, nonce), "features": ["ui-control"]}
+        )
+        await read_json(reader)
+        await write_frame(writer, {"type": "prompt", "text": "stream please"})
+        writer.write_eof()
+        frames = await read_until_terminal(reader)
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await server.stop()
+
+    assert [frame["type"] for frame in frames] == ["start", "delta", "done"]

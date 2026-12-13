@@ -62,8 +62,10 @@ class SidecarManager:
         self._backoff_max = backoff_max
         self._ready_delay = ready_delay
         self._backoff = backoff_initial
+        self._identity: Optional[tuple[str, str]] = None
         self._proc: Optional[asyncio.subprocess.Process] = None
         self._watch_task: Optional[asyncio.Task] = None
+        self._ready_at: Optional[float] = None
         self._stopping = False
         self._lock = asyncio.Lock()
 
@@ -111,16 +113,19 @@ class SidecarManager:
                 conf, _key, peers = await asyncio.to_thread(
                     self._preparer, self.binary, self.config
                 )
-                address = await asyncio.to_thread(
-                    self._runner,
-                    self.binary,
-                    ["-useconffile", str(conf), "-address"],
-                )
-                public_key = await asyncio.to_thread(
-                    self._runner,
-                    self.binary,
-                    ["-useconffile", str(conf), "-publickey"],
-                )
+                if self._identity is None:
+                    address = await asyncio.to_thread(
+                        self._runner,
+                        self.binary,
+                        ["-useconffile", str(conf), "-address"],
+                    )
+                    public_key = await asyncio.to_thread(
+                        self._runner,
+                        self.binary,
+                        ["-useconffile", str(conf), "-publickey"],
+                    )
+                else:
+                    address, public_key = self._identity
             except SidecarError as exc:
                 self._mark(UNAVAILABLE, str(exc))
                 raise
@@ -171,8 +176,9 @@ class SidecarManager:
                 raise SidecarUnavailable("yggstack exited during startup")
             self.address = address
             self.public_key = public_key
+            self._identity = (address, public_key)
             self.peers = list(peers)
-            self._backoff = self._backoff_initial
+            self._ready_at = asyncio.get_running_loop().time()
             self._mark(READY, None)
             logger.info(
                 "ygg sidecar ready (%s): address=%s port=%d peers=%d",
@@ -211,29 +217,46 @@ class SidecarManager:
             self.address = None
             self.public_key = None
             self.peers = []
+            # A stop can precede key regeneration, so the cached identity may be stale.
+            self._identity = None
             self._mark(STOPPED, None)
 
     async def _watch(self, proc: asyncio.subprocess.Process) -> None:
-        code = await proc.wait()
-        if self._stopping or self._proc is not proc:
-            return
-        self._proc = None
-        self.address = None
-        self.public_key = None
-        self._mark(STARTING, f"yggstack exited with code {code}")
-        delay = self._backoff
-        self._backoff = min(self._backoff * 2, self._backoff_max)
-        await asyncio.sleep(delay)
-        if self._stopping:
+        """Own the restart loop: keep retrying with capped backoff until stopped."""
+        loop = asyncio.get_running_loop()
+        while True:
+            code = await proc.wait()
+            if self._stopping or self._proc is not proc:
+                return
+            self._proc = None
+            self.address = None
+            self.public_key = None
+            self._mark(STARTING, f"yggstack exited with code {code}")
+            # A ready period shorter than the current backoff does not reset it.
+            sustained = (
+                self._ready_at is not None
+                and loop.time() - self._ready_at >= self._backoff
+            )
+            self._ready_at = None
+            if sustained:
+                self._backoff = self._backoff_initial
+            while not self._stopping:
+                delay = self._backoff
+                self._backoff = min(self._backoff * 2, self._backoff_max)
+                await asyncio.sleep(delay)
+                if self._stopping:
+                    break
+                try:
+                    await self.start()
+                except SidecarError:
+                    self._mark(
+                        UNAVAILABLE,
+                        self.last_error or "yggstack could not be restarted",
+                    )
+                    continue
+                return
             self._mark(STOPPED, None)
             return
-        try:
-            await self.start()
-        except SidecarError:
-            self._mark(
-                UNAVAILABLE,
-                self.last_error or "yggstack could not be restarted",
-            )
 
     def _mark(self, status: str, error: Optional[str]) -> None:
         self.status = status

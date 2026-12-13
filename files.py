@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import json
 import logging
 import os
 import secrets
+import time
+from collections import OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -17,23 +17,28 @@ try:
 except ImportError:
     import transport
 
+try:
+    from .tools_names import PLATFORM_NAME, registered_tool_name
+except ImportError:
+    from tools_names import PLATFORM_NAME, registered_tool_name
+
+try:
+    from . import results
+except ImportError:
+    import results
+
+try:
+    from .hashing import sha256_file as _sha256_file
+except ImportError:
+    from hashing import sha256_file as _sha256_file
+
 logger = logging.getLogger(__name__)
 
-PLATFORM_NAME = "ygg"
-TOOL_PREFIX = "ygg_"
-SERVE_FILES_TOOL_NAME = f"{TOOL_PREFIX}serve_files"
+SERVE_FILES_TOOL_NAME = registered_tool_name("serve_files")
 MAX_SERVE_PATHS = 10
 MAX_CAPTION = 2000
-HASH_CHUNK_BYTES = 256 * 1024
-
-
-def _sha256_file(path: Path) -> str:
-    """Streamed SHA-256; memory stays bounded at any file size."""
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while chunk := handle.read(HASH_CHUNK_BYTES):
-            digest.update(chunk)
-    return digest.hexdigest()
+MAX_OFFERS_PER_CLIENT = 32
+OFFER_TTL_SECONDS = 15 * 60.0
 
 _SERVE_FILES_SCHEMA = {
     "name": SERVE_FILES_TOOL_NAME,
@@ -61,20 +66,41 @@ _SERVE_FILES_SCHEMA = {
 
 
 class FileOffers:
-    """Bounded, client-scoped offers; ids are only valid for their client."""
+    """Per-client bounded offers with a retention TTL; eviction stays local."""
 
-    def __init__(self, max_offers: int = 256) -> None:
+    def __init__(
+        self,
+        max_offers: int = MAX_OFFERS_PER_CLIENT,
+        *,
+        ttl: float = OFFER_TTL_SECONDS,
+        clock: Any = time.monotonic,
+    ) -> None:
         self.max_offers = max_offers
-        self._offers: dict[tuple[str, str], Any] = {}
+        self.ttl = ttl
+        self._clock = clock
+        self._offers: dict[str, OrderedDict[str, tuple[float, Any]]] = {}
 
     def add(self, client_key: str, offer: Any) -> bool:
-        if len(self._offers) >= self.max_offers:
-            self._offers.pop(next(iter(self._offers)), None)
-        self._offers[(client_key, offer.id)] = offer
+        owned = self._offers.setdefault(client_key, OrderedDict())
+        while len(owned) >= self.max_offers:
+            owned.popitem(last=False)
+        owned[offer.id] = (self._clock(), offer)
         return True
 
     def get(self, client_key: str, file_id: str) -> Optional[Any]:
-        return self._offers.get((client_key, file_id))
+        owned = self._offers.get(client_key)
+        if owned is None:
+            return None
+        entry = owned.get(file_id)
+        if entry is None:
+            return None
+        created, offer = entry
+        if self._clock() - created > self.ttl:
+            del owned[file_id]
+            if not owned:
+                self._offers.pop(client_key, None)
+            return None
+        return offer
 
     def clear(self) -> None:
         self._offers.clear()
@@ -124,23 +150,23 @@ async def _offer_paths(
 ) -> str:
     del caption
     if not isinstance(paths, list) or not paths or len(paths) > MAX_SERVE_PATHS:
-        return json.dumps({"ok": False, "error": "invalid_paths"})
+        return results.error("invalid_paths")
     resolved = []
     for value in paths:
         path = _safe_path(root, value)
         if path is None:
-            return json.dumps({"ok": False, "error": "invalid_path"})
+            return results.error("invalid_path")
         resolved.append(path)
     offered = []
     for path in resolved:
         try:
             size = path.stat().st_size
         except OSError:
-            return json.dumps({"ok": False, "error": "unreadable"})
+            return results.error("unreadable")
         try:
             digest = await asyncio.to_thread(_sha256_file, path)
         except OSError:
-            return json.dumps({"ok": False, "error": "unreadable"})
+            return results.error("unreadable")
         file_id = secrets.token_hex(12)
         offer = SimpleNamespace(
             id=file_id,
@@ -155,9 +181,9 @@ async def _offer_paths(
             file_id, path.name, offer.mime, size, digest
         )
         if not emitted:
-            return json.dumps({"ok": False, "error": "unsupported"})
+            return results.error("unsupported")
         offered.append({"name": path.name, "size": size})
-    return json.dumps({"ok": True, "offered": offered})
+    return results.ok(offered=offered)
 
 
 def register_serve_files(ctx: Any, service: Any, root: Optional[Path]) -> bool:
@@ -172,7 +198,7 @@ def register_serve_files(ctx: Any, service: Any, root: Optional[Path]) -> bool:
         session_id = kwargs.get("session_id") or kwargs.get("conversation_id") or ""
         session = service.find_ui_session(session_id)
         if session is None or session.terminal or session.cancelled:
-            return json.dumps({"ok": False, "error": "no_active_stream"})
+            return results.error("no_active_stream")
         try:
             return await _offer_paths(
                 service,
@@ -183,7 +209,7 @@ def register_serve_files(ctx: Any, service: Any, root: Optional[Path]) -> bool:
             )
         except Exception as exc:
             logger.debug("ygg serve_files failed: %s", type(exc).__name__)
-            return json.dumps({"ok": False, "error": "internal_error"})
+            return results.error("internal_error")
 
     try:
         registration = register_tool(

@@ -27,7 +27,7 @@ class ResponderBase(FakeBaseAdapter):
 
 @pytest.fixture
 def server(tmp_path):
-    gateway_adapter.ChannelService._instance = None
+    gateway_adapter.ChannelService.reset_for_tests()
     config = transport.ChannelConfig(
         state_dir=tmp_path, local_port=free_port(), turn_timeout=5.0
     )
@@ -43,7 +43,7 @@ def server(tmp_path):
         service, ResponderBase, "ygg", SendResult, MessageEvent
     )(None)
     yield service, adapter, allowlist
-    gateway_adapter.ChannelService._instance = None
+    gateway_adapter.ChannelService.reset_for_tests()
 
 
 def test_models_request_parses_the_session_id():
@@ -175,3 +175,31 @@ async def test_models_frame_is_served_before_the_prompt(server):
         writer.close()
         await writer.wait_closed()
         await adapter.disconnect()
+
+
+async def test_failing_catalog_provider_ends_with_internal_error(tmp_path, client_key):
+    async def provider(client_key, session_id):
+        raise RuntimeError("catalog backend down")
+
+    server = transport.ChannelServer(
+        transport.ChannelConfig(
+            state_dir=tmp_path, local_port=free_port(), turn_timeout=5.0
+        ),
+        transport.Allowlist(
+            tmp_path / "allowlist.json",
+            env_reader=lambda: public_key_hex(client_key),
+        ),
+    )
+    server.model_catalog_provider = provider
+    await server.start()
+    try:
+        reader, writer, nonce = await open_client(server.port)
+        await authenticate(reader, writer, client_key, nonce)
+        await write_frame(writer, {"type": "models", "session_id": "s1"})
+        frames = await read_until_terminal(reader)
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await server.stop()
+
+    assert frames == [{"type": "error", "message": transport.ERR_INTERNAL}]

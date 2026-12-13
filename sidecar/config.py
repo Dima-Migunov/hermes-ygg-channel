@@ -10,6 +10,8 @@ try:
     from ..transport import (
         PRIVATE_KEY_RE,
         ChannelConfig,
+        ConfigError,
+        parse_peers,
         read_safe_bytes,
         require_safe_state_directory,
         write_file_atomic,
@@ -19,6 +21,8 @@ except ImportError:
 
     PRIVATE_KEY_RE = transport.PRIVATE_KEY_RE
     ChannelConfig = transport.ChannelConfig
+    ConfigError = transport.ConfigError
+    parse_peers = transport.parse_peers
     read_safe_bytes = transport.read_safe_bytes
     require_safe_state_directory = transport.require_safe_state_directory
     write_file_atomic = transport.write_file_atomic
@@ -89,7 +93,6 @@ def ensure_key(binary: Path, state_dir: Path) -> str:
         raise SidecarError("yggstack -genconf did not return a private key")
     try:
         write_file_atomic(path, (key + "\n").encode("ascii"), prefix=".ygg.key.")
-        os.chmod(path, 0o600)
     except OSError as exc:
         raise SidecarError(
             f"private key {path} could not be written ({exc})"
@@ -110,7 +113,6 @@ def write_config(path: Path, config: dict) -> None:
     payload = json.dumps(config, indent=2) + "\n"
     try:
         write_file_atomic(path, payload.encode("utf-8"), prefix=".ygg.conf.")
-        os.chmod(path, 0o600)
     except OSError as exc:
         raise SidecarError(f"config {path} could not be written ({exc})") from None
 
@@ -120,10 +122,16 @@ def snapshot_peers(path: Path = PEERS_PATH) -> list[str]:
         lines = Path(path).read_text(encoding="utf-8").splitlines()
     except OSError as exc:
         raise SidecarError(f"peer snapshot {path} is unreadable ({exc})") from None
-    peers = [line.strip() for line in lines if line.strip() and not line.lstrip().startswith("#")]
+    raw = " ".join(line.split("#", 1)[0].strip() for line in lines)
+    try:
+        peers = parse_peers(raw)
+    except ConfigError:
+        raise SidecarError(
+            f"peer snapshot {path} contains an invalid peer URI"
+        ) from None
     if not peers:
         raise SidecarError(f"peer snapshot {path} is empty")
-    return peers
+    return list(peers)
 
 
 def effective_peers(config: ChannelConfig, *, snapshot: Path = PEERS_PATH) -> list[str]:

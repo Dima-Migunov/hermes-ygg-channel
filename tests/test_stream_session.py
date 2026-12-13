@@ -139,3 +139,52 @@ async def test_cancelled_session_writes_nothing_more():
 
     assert [frame["type"] for frame in writer.frames()] == ["start"]
     assert session.cancelled
+
+
+def _reference_chunks(text: str, limit: int) -> list[str]:
+    """The pre-refactor per-character greedy split, kept as the oracle."""
+    chunks: list[str] = []
+    current: list[str] = []
+    size = 0
+    for char in text:
+        char_size = len(char.encode("utf-8"))
+        if size + char_size > limit:
+            if current:
+                chunks.append("".join(current))
+            current = [char]
+            size = char_size
+        else:
+            current.append(char)
+            size += char_size
+    if current:
+        chunks.append("".join(current))
+    return chunks
+
+
+def test_chunk_text_matches_the_reference_split_for_mixed_widths():
+    import random
+
+    alphabet = "ae\u00e9\u0436\u20ac\U0001f600"
+    rng = random.Random(20261213)
+    texts = [alphabet, alphabet * 5000, "", "a", "\U0001f600" * 3]
+    texts += ["".join(rng.choice(alphabet) for _ in range(rng.randint(0, 300))) for _ in range(40)]
+    limits = [1, 2, 3, 4, 7, 16, 64, 1024, transport.MAX_DELTA_BYTES]
+
+    for text in texts:
+        for limit in limits:
+            chunks = transport.chunk_text(text, limit)
+            assert chunks == _reference_chunks(text, limit)
+            assert "".join(chunks) == text
+            for chunk in chunks:
+                size = len(chunk.encode("utf-8"))
+                assert size <= limit or len(chunk) == 1
+
+
+def test_chunk_text_default_cap_never_splits_a_character():
+    text = "a\u00e9\u20ac\U0001f600" * 40000
+
+    chunks = transport.chunk_text(text)
+
+    assert "".join(chunks) == text
+    assert all(len(chunk.encode("utf-8")) <= transport.MAX_DELTA_BYTES for chunk in chunks)
+    assert len(chunks) > 1

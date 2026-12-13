@@ -135,3 +135,42 @@ def test_configured_root_must_be_a_directory(tmp_path, monkeypatch):
     assert files.files_dir_from_env() is None
     monkeypatch.setenv("HERMES_YGG_FILES_DIR", str(tmp_path))
     assert files.files_dir_from_env() == tmp_path.resolve()
+
+
+def test_offers_are_bounded_per_client(root):
+    offers = files.FileOffers(max_offers=2)
+
+    for index in range(3):
+        offers.add("client-a", SimpleNamespace(id=f"file-{index}"))
+    offers.add("client-b", SimpleNamespace(id="file-b"))
+
+    assert offers.get("client-a", "file-0") is None
+    assert offers.get("client-a", "file-2") is not None
+    assert offers.get("client-b", "file-b") is not None
+
+
+def test_one_client_cannot_evict_another_clients_offer(root):
+    offers = files.FileOffers(max_offers=2)
+    offers.add("client-a", SimpleNamespace(id="file-a"))
+
+    for index in range(5):
+        offers.add("client-b", SimpleNamespace(id=f"file-{index}"))
+
+    assert offers.get("client-a", "file-a") is not None
+
+
+def test_expired_offer_is_refused(root):
+    class Clock:
+        now = 1000.0
+
+        def __call__(self):
+            return self.now
+
+    clock = Clock()
+    offers = files.FileOffers(clock=clock)
+    offers.add("client-a", SimpleNamespace(id="file-1"))
+    assert offers.get("client-a", "file-1") is not None
+
+    clock.now += files.OFFER_TTL_SECONDS + 1
+
+    assert offers.get("client-a", "file-1") is None

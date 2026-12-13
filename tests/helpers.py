@@ -104,3 +104,20 @@ async def echo_handler(prompt: Any, session: Any, client_key: str) -> None:
 async def fail_handler(prompt: Any, session: Any, client_key: str) -> None:
     del prompt, client_key
     await session.fail("internal_error")
+
+
+async def open_file_get(
+    server: Any,
+    private_key: Any,
+    file_id: str,
+    offset: int = 0,
+    features: tuple[str, ...] = ("file-transfer", "file-transfer-binary"),
+) -> tuple[Any, Any, dict]:
+    """Authenticate with file features and send one ``file_get``."""
+    reader, writer, nonce = await open_client(server.port)
+    await write_frame(writer, {**hello_frame(private_key, nonce), "features": list(features)})
+    reply = await read_json(reader)
+    await write_frame(
+        writer, {"type": "file_get", "file_id": file_id, "offset": offset}
+    )
+    return reader, writer, reply

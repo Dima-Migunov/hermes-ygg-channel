@@ -241,6 +241,45 @@ async def test_attachment_rejected_when_handler_cannot_take_them(
 
 
 @pytest.mark.asyncio
+async def test_oversized_attachment_line_is_rejected(tmp_path, client_key):
+    calls = []
+
+    async def handler(prompt, session, key, attachments):
+        calls.append(attachments)
+        await session.finish()
+
+    server = transport.ChannelServer(
+        config(tmp_path), allowlist(tmp_path, public_key_hex(client_key)), handler
+    )
+    await server.start()
+    try:
+        reader, writer, nonce = await open_client(server.port)
+        await authenticate(reader, writer, client_key, nonce)
+        await write_frame(
+            writer,
+            {
+                "type": "prompt",
+                "text": "hi",
+                "attachments": [meta(size=100 * 1024)],
+            },
+        )
+        line = transport.encode_frame(chunk(data=b"x" * (80 * 1024)))
+        assert len(line) > transport.MAX_FRAME_BYTES
+        writer.write(line)
+        await writer.drain()
+        frames = await read_until_terminal(reader)
+    finally:
+        writer.close()
+        await writer.wait_closed()
+        await server.stop()
+
+    assert frames == [
+        {"type": "error", "message": transport.ERR_ATTACHMENT_TOO_LARGE}
+    ]
+    assert calls == []
+
+
+@pytest.mark.asyncio
 async def test_gateway_stages_attachments_into_the_event(tmp_path, monkeypatch):
     base = types.ModuleType("gateway.platforms.base")
     staged_calls = []
@@ -306,3 +345,53 @@ async def test_gateway_stages_attachments_into_the_event(tmp_path, monkeypatch):
     assert events[0]["media_urls"] == ["/cache/document.txt", "/cache/image.png"]
     assert events[0]["media_filenames"] == ["doc.txt", "image.png"]
     assert events[0]["media_types"] == ["text/plain", "image/png"]
+
+
+@pytest.mark.asyncio
+async def test_handler_signature_is_bound_once_for_two_prompts(
+    tmp_path, client_key, monkeypatch
+):
+    import inspect as inspect_module
+
+    from transport_core import server as server_module
+
+    calls = []
+
+    def counting_signature(handler):
+        calls.append(handler)
+        return inspect_module.signature(handler)
+
+    monkeypatch.setattr(
+        server_module,
+        "inspect",
+        types.SimpleNamespace(
+            signature=counting_signature,
+            isawaitable=inspect_module.isawaitable,
+        ),
+    )
+
+    async def handler(prompt, session, key, attachments):
+        del prompt, key, attachments
+        await session.finish()
+
+    server = transport.ChannelServer(
+        config(tmp_path), allowlist(tmp_path, public_key_hex(client_key)), handler
+    )
+    await server.start()
+    try:
+        for offset in (0, 100):
+            reader, writer, nonce = await open_client(server.port)
+            await authenticate(reader, writer, client_key, nonce)
+            await write_frame(
+                writer, {"type": "prompt", "text": f"hi{offset}",
+                         "attachments": [meta()]}
+            )
+            await write_frame(writer, chunk(data=b"abc"))
+            frames = await read_until_terminal(reader)
+            assert frames[-1]["type"] == "done"
+            writer.close()
+            await writer.wait_closed()
+    finally:
+        await server.stop()
+
+    assert len(calls) == 1

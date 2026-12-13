@@ -54,7 +54,10 @@ def test_manifest_declares_every_setting():
 
 
 def test_every_declared_variable_is_read_by_the_plugin():
-    source = (ROOT / "transport.py").read_text(encoding="utf-8")
+    source = "".join(
+        path.read_text(encoding="utf-8")
+        for path in (ROOT / "transport.py", *sorted((ROOT / "transport_core").glob("*.py")))
+    )
 
     for name in declared_env_names():
         assert name in source, f"{name} is declared but never read"
