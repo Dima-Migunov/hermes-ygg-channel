@@ -303,6 +303,12 @@ and response type match a pending call on the current connection. Duplicate,
 wrong-request, and post-terminal responses are ignored; `tool_wait` and
 `tool_result` are idempotent and never terminate the turn.
 
+Hermes' built-in `clarify` tool renders through the same UI: each native
+clarify question arrives as a `prompt_user` card (choices, multi-select,
+free-text "Other", Skip, Cancel) and the answer resolves the clarify in the
+same turn. When no stream can render the card, the gateway falls back to its
+text clarify prompt.
+
 ### File offers and downloads
 
 When `file-transfer` is negotiated, the assistant may offer files before the

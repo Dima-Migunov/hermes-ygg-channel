@@ -65,6 +65,8 @@ PLATFORM_HINT = (
 )
 
 METADATA_SCHEMA = 1
+CLARIFY_SKIP_VALUE = "__ygg_clarify_skip__"
+CLARIFY_CANCEL_VALUE = "__ygg_clarify_cancel__"
 TOOL_ARG_MAX_BYTES = 15 * 1024
 TOOL_ARG_STRING_MAX = 2048
 TOOL_ARG_KEYS_MAX = 24
@@ -1270,6 +1272,25 @@ class ChannelService:
         if not pending.future.done():
             pending.future.set_result(result)
 
+    def cancel_ui_call(
+        self, session: transport.StreamSession, tool_call_id: str
+    ) -> Optional[Any]:
+        """Resolve one pending call by its tool-call id; None when already gone."""
+        with self.ui.lock:
+            key = next(
+                (
+                    key
+                    for key, pending in self.ui.pending.items()
+                    if pending.session is session
+                    and pending.tool_call_id == tool_call_id
+                ),
+                None,
+            )
+            pending = self.ui.pending.pop(key, None) if key is not None else None
+        if pending is not None and not pending.future.done():
+            pending.future.set_result(results.failure("cancelled"))
+        return pending
+
     def cancel_session_ui_calls(self, session: transport.StreamSession) -> None:
         with self.ui.lock:
             keys = [
@@ -1937,6 +1958,97 @@ def _no_active_stream_result(send_result: Any) -> Any:
     return send_result(success=False, error="no active ygg stream")
 
 
+def _gateway_clarify() -> Any:
+    from approval import clarify_gateway
+
+    return clarify_gateway
+
+
+def _clarify_prompt_payload(
+    question: str, choices: Any, multi_select: bool
+) -> dict:
+    """One built-in clarify question as an interactive `prompt_user` form."""
+    children: list[dict] = []
+    if choices:
+        options = [{"label": str(choice), "value": str(choice)} for choice in choices]
+        control: dict[str, Any] = {
+            "_type": "CheckboxGroup" if multi_select else "RadioGroup",
+            "name": "q0",
+            "options": options,
+            "required": not multi_select,
+        }
+        if not multi_select:
+            control["defaultValue"] = options[0]["value"]
+        children.append(control)
+        children.append(
+            {
+                "_type": "Input",
+                "name": "q0_other",
+                "label": "Other",
+                "placeholder": "Type your answer",
+                "required": False,
+            }
+        )
+    else:
+        children.append({"_type": "Input", "name": "q0", "required": True})
+    children.append({"_type": "Button", "label": "Send", "submit": True})
+    children.append(
+        {
+            "_type": "Button",
+            "label": "Skip",
+            "_action": {"type": "answer", "value": CLARIFY_SKIP_VALUE},
+        }
+    )
+    children.append(
+        {
+            "_type": "Button",
+            "label": "Cancel",
+            "_action": {"type": "answer", "value": CLARIFY_CANCEL_VALUE},
+        }
+    )
+    return {
+        "question": question,
+        "components": [
+            {"_type": "Form", "_action": {"type": "answer"}, "children": children}
+        ],
+    }
+
+
+def _clarify_answer(payload: dict, multi_select: bool) -> str:
+    """Selected choice, free text, or skip from one `prompt_user` answer."""
+    value = payload.get("value")
+    if value == CLARIFY_SKIP_VALUE:
+        return _gateway_clarify().SKIPPED
+    if value == CLARIFY_CANCEL_VALUE:
+        return _clarify_cancelled()
+    if isinstance(value, dict):
+        other = value.get("q0_other")
+        if isinstance(other, str) and other.strip():
+            return other.strip()
+        value = value.get("q0")
+    if value is None:
+        return ""
+    if multi_select:
+        selected = value if isinstance(value, list) else [value]
+        return json.dumps([str(item) for item in selected], ensure_ascii=False)
+    return str(value)
+
+
+def _resolve_clarify(clarify_id: str, response: str) -> bool:
+    try:
+        return bool(_gateway_clarify().resolve_gateway_clarify(clarify_id, response))
+    except Exception as exc:
+        logger.debug("clarify resolve skipped: %s", type(exc).__name__)
+        return False
+
+
+def _clarify_cancelled() -> str:
+    try:
+        return _gateway_clarify().CANCELLED
+    except Exception:
+        return "\x00cancelled"
+
+
 def build_adapter_class(
     service: ChannelService,
     base: Any,
@@ -1951,6 +2063,8 @@ def build_adapter_class(
         def __init__(self, config: Any) -> None:
             super().__init__(config, platform)
             self._server: Optional[transport.ChannelServer] = None
+            self._clarify_tasks: dict[str, asyncio.Task] = {}
+            self._clarify_sessions: dict[str, transport.StreamSession] = {}
 
         async def connect(self, *, is_reconnect: bool = False) -> bool:
             del is_reconnect
@@ -2007,6 +2121,81 @@ def build_adapter_class(
                 finalize = True
             await deliver_message(service, self, session, content, finalize=finalize)
             return send_result(success=True, message_id=session.chat_id)
+
+        async def send_clarify(
+            self,
+            chat_id: str,
+            question: str,
+            choices: Any,
+            clarify_id: str,
+            session_key: str,
+            metadata: Any = None,
+        ) -> Any:
+            """Render Hermes' native clarify card as `prompt_user` UI."""
+            del session_key, metadata
+            session = self._session(chat_id)
+            if session is None:
+                return _no_active_stream_result(send_result)
+            multi_select = False
+            try:
+                pending = _gateway_clarify().get_pending(clarify_id)
+                multi_select = bool(getattr(pending, "multi_select", False))
+            except Exception:
+                pass
+            payload = _clarify_prompt_payload(question, choices, multi_select)
+            ui_pending, error = await service.begin_ui_wait(
+                "prompt_user",
+                payload,
+                {"session_id": session.chat_id, "tool_call_id": clarify_id},
+            )
+            if ui_pending is None:
+                return send_result(success=False, error=error)
+            task = asyncio.create_task(
+                self._clarify_await(ui_pending, clarify_id, multi_select)
+            )
+            self._clarify_tasks[clarify_id] = task
+            self._clarify_sessions[clarify_id] = session
+
+            def _done(_task: asyncio.Task) -> None:
+                self._clarify_tasks.pop(clarify_id, None)
+                self._clarify_sessions.pop(clarify_id, None)
+
+            task.add_done_callback(_done)
+            return send_result(success=True, message_id=clarify_id)
+
+        async def retire_clarify_card(
+            self, clarify_id: str, notice: Any = None
+        ) -> None:
+            """Retire a pending clarify card when the gateway stops waiting."""
+            del notice
+            session = self._clarify_sessions.get(clarify_id)
+            if session is None:
+                return
+            pending = service.cancel_ui_call(session, clarify_id)
+            if pending is not None and not session.terminal:
+                await service._ui_emit(
+                    session,
+                    "emit_tool_result",
+                    pending.request_id,
+                    clarify_id,
+                    "prompt_user",
+                )
+
+        async def _clarify_await(
+            self,
+            ui_pending: Any,
+            clarify_id: str,
+            multi_select: bool,
+        ) -> None:
+            raw = await service.await_ui_wait(ui_pending)
+            try:
+                answer_payload = json.loads(raw)
+            except (TypeError, ValueError):
+                answer_payload = None
+            if not isinstance(answer_payload, dict) or answer_payload.get("ok") is False:
+                _resolve_clarify(clarify_id, _clarify_cancelled())
+                return
+            _resolve_clarify(clarify_id, _clarify_answer(answer_payload, multi_select))
 
         async def edit_message(
             self,
