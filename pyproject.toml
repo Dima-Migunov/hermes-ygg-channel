@@ -4,7 +4,9 @@ version = "0.4.1"
 description = "Direct Yggdrasil channel platform plugin for Hermes Agent"
 requires-python = ">=3.10"
 dependencies = [
-    "cryptography>=51.0",
+    # Hermes pins cryptography==50.0.2 with a uv override; a higher floor is
+    # unsatisfiable inside the gateway environment and disables the plugin.
+    "cryptography>=50.0.2",
 ]
 
 [project.optional-dependencies]
