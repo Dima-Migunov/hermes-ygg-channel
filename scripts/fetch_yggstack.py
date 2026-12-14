@@ -18,6 +18,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+try:
+    import hermes_channel_common  # noqa: F401
+except ModuleNotFoundError:
+    # Dev fallback: the sibling library checkout; production installs it
+    # through the hermes-channel-common plugin.
+    _sibling = ROOT.parent.parent / "hermes-channel-common" / "app" / "src"
+    if _sibling.is_dir():
+        sys.path.insert(0, str(_sibling))
 
 from sidecar.install import ASSETS, YGGSTACK_VERSION  # noqa: E402
 

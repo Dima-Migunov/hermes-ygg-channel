@@ -1,21 +1,7 @@
-"""Compact ``{"ok": ...}`` tool-result JSON, so every call site agrees."""
+"""Compact tool-result JSON; the shared implementation lives in the library."""
 
 from __future__ import annotations
 
-import json
-from typing import Any
+from hermes_channel_common.results import error, failure, ok
 
-_SEPARATORS = (",", ":")
-
-
-def ok(**fields: Any) -> str:
-    return json.dumps({"ok": True, **fields}, separators=_SEPARATORS)
-
-
-def error(code: str) -> str:
-    return json.dumps({"ok": False, "error": code}, separators=_SEPARATORS)
-
-
-def failure(code: str) -> dict:
-    """The same shape as :func:`error` for payloads that are not JSON strings."""
-    return {"ok": False, "error": code}
+__all__ = ["error", "failure", "ok"]

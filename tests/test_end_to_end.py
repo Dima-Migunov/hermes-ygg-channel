@@ -101,13 +101,13 @@ async def test_disconnect_releases_every_tracked_key(responder):
     )
     service.history_tool_calls(session.chat_id, [{"role": "user"}])
     service.router.consume(session.chat_id, "hello")
-    assert service.ui.sessions and service.ui.announced
-    assert service.ui.history and service._pending_tools
+    assert service.ui.state.sessions and service.core.tools._announced
+    assert service.core.tools._history_cache and service._pending_tools
 
     await adapter.disconnect()
 
-    assert service.ui.sessions == {}
-    assert service.ui.announced == {}
-    assert service.ui.history == {}
-    assert service.ui.pending == {}
+    assert service.ui.state.sessions == {}
+    assert service.core.tools._announced == {}
+    assert service.core.tools._history_cache == {}
+    assert service.ui.state.pending == {}
     assert service._pending_tools == {}

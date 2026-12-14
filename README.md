@@ -12,7 +12,11 @@ with a signed challenge, so the channel does not use TLS on top of the mesh.
 
 ## Installation
 
+Install the shared library plugin first; the channel plugin declares it in
+`requires_plugins`:
+
 ```bash
+hermes plugins install Dima-Migunov/hermes-channel-common --ref <40-char sha> --yes-deps --enable
 hermes plugins install ygg-channel
 hermes plugins enable ygg-channel
 ```
@@ -430,15 +434,16 @@ openspec validate --all
 ```
 
 `transport.py`, `transport_core/`, `tools_names.py`, `results.py`,
-`hashing.py`, `files.py` and `sidecar/` never import Hermes. `gateway_adapter.py`
-holds all Hermes integration and imports the gateway only inside `register`.
+`hashing.py`, `files.py` and `sidecar/` never import Hermes; the shared
+Hermes-free behavior lives in `hermes_channel_common`. `gateway_adapter.py`
+holds the thin platform adapter and imports the gateway only inside `register`.
 
 | Module | Contents |
 | --- | --- |
-| `gateway_adapter.py` | Hermes platform adapter, response router, slash commands, `UiState` |
+| `gateway_adapter.py` | Thin Yggdrasil platform adapter built on `hermes_channel_common` |
 | `tools.py` | UI tools and the retained `present` task |
-| `tools_names.py` | Platform name, tool prefix, prefix add/strip helpers |
-| `results.py` | Compact `{"ok": ...}` tool-result JSON |
+| `tools_names.py` | Platform name, tool prefix; delegates naming rules to the library |
+| `results.py` | Re-exports the library's compact `{"ok": ...}` tool-result JSON |
 | `files.py` | `serve_files` tool and the per-client offer registry |
-| `hashing.py` | The single streamed SHA-256 helper |
+| `hashing.py` | Re-exports the library's streamed SHA-256 helper |
 | `sidecar/` | Managed `yggstack` download, config, supervision |
