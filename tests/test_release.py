@@ -135,6 +135,15 @@ def test_cross_check_omits_the_header_without_a_token(monkeypatch):
     assert seen["auth"] is None
 
 
+def test_workflows_check_out_the_shared_channel_library():
+    for name in ("release.yml", "test.yml"):
+        workflow = (ROOT / ".github" / "workflows" / name).read_text(
+            encoding="utf-8"
+        )
+        assert "hermes-channel-common.git" in workflow
+        assert "../../hermes-channel-common" in workflow
+
+
 def test_release_workflow_passes_the_token_to_the_fetch_step():
     release = yaml.safe_load(
         (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
