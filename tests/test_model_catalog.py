@@ -84,6 +84,76 @@ def test_catalog_is_bounded_and_drops_invalid_rows():
     assert transport.clean_model_catalog({"providers": "no"}) is None
 
 
+def test_catalog_carries_mode_fields():
+    catalog = {
+        "providers": [
+            {
+                "slug": "openai",
+                "name": "OpenAI",
+                "models": ["gpt-5.1"],
+                "total_models": 1,
+                "is_current": True,
+                "modes": {"gpt-5.1": ["instant", "thinking"]},
+            }
+        ],
+        "current_model": "gpt-5.1",
+        "current_provider": "openai",
+        "current_mode": "thinking",
+    }
+    frame = transport.clean_model_catalog(catalog)
+    assert frame["providers"][0]["modes"] == {"gpt-5.1": ["instant", "thinking"]}
+    assert frame["current_mode"] == "thinking"
+
+
+def test_catalog_omits_mode_fields_when_absent():
+    frame = transport.clean_model_catalog(
+        {
+            "providers": [
+                {
+                    "slug": "openai",
+                    "name": "OpenAI",
+                    "models": ["m"],
+                    "total_models": 1,
+                    "is_current": True,
+                }
+            ],
+            "current_mode": "",
+        }
+    )
+    assert "modes" not in frame["providers"][0]
+    assert "current_mode" not in frame
+
+    frame = transport.clean_model_catalog(
+        {"providers": [], "current_mode": 7}
+    )
+    assert "current_mode" not in frame
+
+
+def test_catalog_bounds_mode_entries():
+    catalog = {
+        "providers": [
+            {
+                "slug": "openai",
+                "name": "OpenAI",
+                "models": ["gpt-5.1", "gpt-4"],
+                "total_models": 2,
+                "is_current": True,
+                "modes": {
+                    "gpt-5.1": ["ok", "", 3, "m" * (transport.MAX_MODEL_MODE_NAME + 1)]
+                    + ["x"] * 12,
+                    "gpt-4": "not-a-list",
+                    "ghost": ["sneaky"],
+                    7: ["int-key"],
+                },
+            }
+        ],
+        "current_mode": "m" * (transport.MAX_MODEL_MODE_NAME + 5),
+    }
+    frame = transport.clean_model_catalog(catalog)
+    assert frame["providers"][0]["modes"] == {"gpt-5.1": ["ok"] + ["x"] * 7}
+    assert len(frame["current_mode"]) == transport.MAX_MODEL_MODE_NAME
+
+
 def test_catalog_frame_fits_the_ygg_line_cap():
     row = {
         "slug": "p",
@@ -162,6 +232,7 @@ async def test_models_frame_is_served_before_the_prompt(server):
     try:
         reply = await authenticate(reader, writer, client, nonce)
         assert "models" in reply["features"]
+        assert "model_modes" in reply["features"]
         await write_frame(writer, {"type": "models", "session_id": "s1"})
         catalog = await read_json(reader)
         assert catalog["type"] == "models"

@@ -124,6 +124,7 @@ class ChannelServer:
         available = set(SERVER_FEATURES)
         if self.model_catalog_provider is None:
             available.discard("models")
+            available.discard("model_modes")
         if self.command_catalog_provider is None:
             available.discard("commands")
         if self.session_delete_handler is None:

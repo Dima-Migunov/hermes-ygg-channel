@@ -173,7 +173,7 @@ def sign_hello(private_key: Ed25519PrivateKey, nonce: str) -> dict:
 An accepted hello is answered on the same connection:
 
 ```json
-{"type":"hello","protocol":1,"features":["models","commands","attachments","generative-ui","ui-control","session-delete","file-transfer","file-transfer-binary"]}
+{"type":"hello","protocol":1,"features":["models","model_modes","commands","attachments","generative-ui","ui-control","session-delete","file-transfer","file-transfer-binary"]}
 ```
 
 `features` lists optional capabilities; a feature is active only when both
@@ -183,6 +183,7 @@ Recognized features:
 | Feature | Meaning |
 | --- | --- |
 | `models` | The model catalog request is available. |
+| `model_modes` | The catalog may carry per-model mode lists and a `current_mode`; advertised exactly with `models`. |
 | `commands` | The slash-command catalog request is available. |
 | `attachments` | Prompts may declare and upload attachments. |
 | `generative-ui` | The server may emit `tool` frames. |
@@ -206,7 +207,12 @@ The server replies with a bounded catalog:
 ```
 
 The catalog frame is capped at 64 KiB; invalid provider rows are dropped and
-models are trimmed until the frame fits. A client switches models by sending a
+models are trimmed until the frame fits. When `model_modes` is advertised, a
+row may also carry `modes`, a mapping from model id to that model's list of
+mode names, and the frame may carry a top-level `current_mode` string (mode
+names are opaque, at most 8 per model and 32 bytes each, listed only for
+models the row carries); both are absent when the gateway's catalog provides
+no mode data, which is today's shape. A client switches models by sending a
 normal prompt `/model <model> --provider <slug>`; the gateway streams the
 switch confirmation as an ordinary turn.
 

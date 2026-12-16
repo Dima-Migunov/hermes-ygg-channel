@@ -19,6 +19,7 @@ from helpers import (
 
 FULL = {
     "models",
+    "model_modes",
     "commands",
     "attachments",
     "generative-ui",
