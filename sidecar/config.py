@@ -13,6 +13,7 @@ try:
         ConfigError,
         parse_peers,
         read_safe_bytes,
+        repair_state_permissions,
         require_safe_state_directory,
         write_file_atomic,
     )
@@ -24,8 +25,10 @@ except ImportError:
     ConfigError = transport.ConfigError
     parse_peers = transport.parse_peers
     read_safe_bytes = transport.read_safe_bytes
+    repair_state_permissions = transport.repair_state_permissions
     require_safe_state_directory = transport.require_safe_state_directory
     write_file_atomic = transport.write_file_atomic
+from hermes_channel_common.state import PrivateStateError, ensure_private_path
 from .errors import SidecarError
 PEERS_PATH = Path(__file__).with_name("peers.txt")
 PRIVATE_KEY_MAX_BYTES = 4096
@@ -66,8 +69,9 @@ def generate_config(binary: Path) -> dict:
 
 def read_key(path: Path) -> str:
     try:
+        ensure_private_path(path)
         raw = read_safe_bytes(path, max_bytes=PRIVATE_KEY_MAX_BYTES, require_owner_only=True)
-    except OSError as exc:
+    except (OSError, PrivateStateError) as exc:
         raise SidecarError(f"private key {path} is unreadable ({exc})") from None
     key = raw.decode("ascii", "ignore").strip()
     if not key:
@@ -144,6 +148,10 @@ def prepare(
     binary: Path, config: ChannelConfig
 ) -> tuple[Path, str, list[str]]:
     """Write ``ygg.conf`` and return its path, the key, and the peers."""
+    try:
+        repair_state_permissions(config)
+    except PrivateStateError as exc:
+        raise SidecarError(f"state directory {config.state_dir} is unusable ({exc})") from None
     key = ensure_key(binary, config.state_dir)
     peers = effective_peers(config)
     template = generate_config(binary)

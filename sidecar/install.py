@@ -24,6 +24,7 @@ try:
     from ..hashing import sha256_file
 except ImportError:
     from hashing import sha256_file
+from hermes_channel_common.state import PrivateStateError, ensure_private_path
 from .errors import SidecarUnavailable
 # Newest published upstream yggstack release. The plugin re-publishes these
 # assets on its own ``v<plugin version>`` release (the version in plugin.yaml,
@@ -212,6 +213,10 @@ def ensure_binary(
             f"no pinned yggstack asset for {current[0]}/{current[1]}"
         )
     destination = config.state_dir / "yggstack" / asset.name
+    try:
+        ensure_private_path(destination.parent, recursive=True)
+    except PrivateStateError as exc:
+        raise SidecarUnavailable("sidecar state is not private") from None
     if destination.is_file() and (
         _trusted_install(destination, asset.sha256)
         or sha256_file(destination) == asset.sha256

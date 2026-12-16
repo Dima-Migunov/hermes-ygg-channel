@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
+from hermes_channel_common import state as _private_state
+
 from .frames import (
     DEFAULT_LOCAL_PORT,
     DEFAULT_MAX_CONNECTIONS,
@@ -229,35 +231,34 @@ def read_safe_bytes(
 
 
 def require_safe_state_directory(path: Path) -> None:
-    resolved = path.resolve()
     try:
-        info = resolved.stat()
+        info = path.lstat()
     except OSError as exc:
         raise PermissionError(
             f"{path}: state directory cannot be checked ({type(exc).__name__})"
-        ) from exc
+        ) from None
+    if stat.S_ISLNK(info.st_mode):
+        raise PermissionError(f"{path}: state directory is a symbolic link")
     if not stat.S_ISDIR(info.st_mode):
         raise PermissionError(f"{path}: state directory is not a directory")
-    if not hasattr(os, "getuid"):
-        return
-    if info.st_uid != os.getuid():
-        raise PermissionError(
-            f"{path}: state directory is not owned by the current user"
-        )
-    if info.st_mode & 0o077:
-        # The plugin installer can leave its directory group-readable under a
-        # permissive umask; the owner may tighten its own state directory.
-        try:
-            os.chmod(resolved, 0o700)
-            info = resolved.stat()
-        except OSError as exc:
-            raise PermissionError(
-                f"{path}: state directory must be private ({type(exc).__name__})"
-            ) from None
-    if info.st_mode & 0o077:
-        raise PermissionError(
-            f"{path}: state directory must not grant group or other permissions"
-        )
+    try:
+        _private_state.ensure_private_path(path)
+    except _private_state.PrivateStateError as exc:
+        raise PermissionError(str(exc)) from None
+
+
+def repair_state_permissions(config: ChannelConfig) -> None:
+    """Tighten owned plugin/sidecar state after an install or update."""
+    for path in (
+        config.state_dir,
+        config.key_path,
+        config.conf_path,
+        config.allowlist_path,
+    ):
+        _private_state.ensure_private_path(path)
+    _private_state.ensure_private_path(
+        config.state_dir / "yggstack", recursive=True
+    )
 
 
 def write_file_atomic(path: Path, payload: bytes, *, prefix: str) -> None:

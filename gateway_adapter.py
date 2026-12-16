@@ -408,6 +408,10 @@ class ChannelService:
             if self.server is not None:
                 return self.server
             config = self.config
+            try:
+                transport.repair_state_permissions(config)
+            except PermissionError as exc:
+                raise transport.ConfigError(str(exc)) from None
             allowlist = self.allowlist
             factory = self._manager_factory
             try:

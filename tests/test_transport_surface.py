@@ -172,6 +172,7 @@ PUBLIC_NAMES = [
     "re",
     "read_frame",
     "read_safe_bytes",
+    "repair_state_permissions",
     "require_safe_state_directory",
     "secrets",
     "server",

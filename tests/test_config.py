@@ -79,6 +79,36 @@ def test_missing_binary_fails_at_startup_with_the_setting_name(tmp_path):
     assert "HERMES_YGG_BIN" in str(excinfo.value)
 
 
+def test_repair_state_permissions_repairs_installed_state(tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    binary_dir = state / "yggstack"
+    binary_dir.mkdir(parents=True)
+    state.chmod(0o775)
+    binary_dir.chmod(0o775)
+    (state / "ygg.key").write_text("a" * 128, encoding="utf-8")
+    (state / "ygg.conf").write_text("{}", encoding="utf-8")
+    (state / "allowlist.json").write_text("{}", encoding="utf-8")
+    binary = binary_dir / "yggstack-linux-amd64-static"
+    binary.write_text("#!/bin/sh\n", encoding="utf-8")
+    for path in (
+        state / "ygg.key",
+        state / "ygg.conf",
+        state / "allowlist.json",
+    ):
+        path.chmod(0o644)
+    binary.chmod(0o755)
+
+    config = transport.ChannelConfig(state_dir=state)
+    transport.repair_state_permissions(config)
+
+    assert state.stat().st_mode & 0o777 == 0o700
+    assert binary_dir.stat().st_mode & 0o777 == 0o700
+    assert (state / "ygg.key").stat().st_mode & 0o777 == 0o600
+    assert (state / "ygg.conf").stat().st_mode & 0o777 == 0o600
+    assert (state / "allowlist.json").stat().st_mode & 0o777 == 0o600
+    assert binary.stat().st_mode & 0o777 == 0o700
+
+
 def test_unusable_state_directory_fails_at_startup(tmp_path, monkeypatch):
     state_file = tmp_path / "state-file"
     state_file.write_text("not a directory")
