@@ -68,6 +68,11 @@ jobs:
         with:
           ref: ${{ needs.release.outputs.tag }}
 
+      - name: Check out shared channel library
+        run: |
+          mkdir -p ../../hermes-channel-common
+          git clone --depth 1 "https://github.com/${{ github.repository_owner }}/hermes-channel-common.git" ../../hermes-channel-common/app
+
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"

@@ -136,12 +136,13 @@ def test_cross_check_omits_the_header_without_a_token(monkeypatch):
 
 
 def test_workflows_check_out_the_shared_channel_library():
-    for name in ("release.yml", "test.yml"):
+    expected = {"release.yml": 2, "test.yml": 1}
+    for name, count in expected.items():
         workflow = (ROOT / ".github" / "workflows" / name).read_text(
             encoding="utf-8"
         )
-        assert "hermes-channel-common.git" in workflow
-        assert "../../hermes-channel-common/app" in workflow
+        assert workflow.count("hermes-channel-common.git") == count
+        assert workflow.count("../../hermes-channel-common/app") == count
 
 
 def test_release_workflow_passes_the_token_to_the_fetch_step():
