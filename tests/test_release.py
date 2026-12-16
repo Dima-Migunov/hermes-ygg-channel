@@ -141,7 +141,7 @@ def test_workflows_check_out_the_shared_channel_library():
             encoding="utf-8"
         )
         assert "hermes-channel-common.git" in workflow
-        assert "../../hermes-channel-common" in workflow
+        assert "../../hermes-channel-common/app" in workflow
 
 
 def test_release_workflow_passes_the_token_to_the_fetch_step():
