@@ -389,9 +389,27 @@ independently.
 Exceeding the per-client prompt limit (or the connection limit) answers
 `too_many_connections`; the error code is the same for both bounds, and only
 the per-client case leaves the first stream running. Rejected hellos consume no
-prompt quota. When the client disconnects, the
-session is cancelled and later output for that turn is dropped. A turn that
-exceeds its byte budget ends with a single `response_too_large` terminal error.
+prompt quota. A turn that exceeds its byte budget ends with a single
+`response_too_large` terminal error.
+
+### Close and Stop behavior
+
+- A fully closed client connection during a prompt stops the stream and
+  requests cancellation of the active Hermes turn for that client key and
+  session through Hermes' adapter cancellation seams; protocol 1 adds no cancel
+  frame. No terminal frame is written, late output from the stopped turn is
+  discarded, and the stopped turn is not recorded as completed.
+- While server-side cancellation settles, the client key and session slot stay
+  reserved for up to 5 seconds. A prompt sent for the same pair during that
+  window receives `session_busy`; after the slot is released, a later prompt is
+  accepted. Unrelated sessions continue normally.
+- Cancellation is bounded: if the running Hermes version exposes no supported
+  cancellation seam, cancellation raises, or it does not confirm within the
+  bound, the server still releases the slot after the wait so the session can
+  continue, while residual output from the stopped turn stays suppressed. Older
+  clients may see `session_busy` right after Stop and need to retry.
+- Closing only the write side (a TCP half-close) is not a stop: the server
+  still delivers the complete response and does not cancel the turn.
 
 ## Security model
 

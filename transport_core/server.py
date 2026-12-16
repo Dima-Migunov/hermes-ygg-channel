@@ -6,6 +6,7 @@ import asyncio
 import base64
 import inspect
 import logging
+import math as _math
 import time
 from typing import Any, Callable, Optional
 
@@ -13,6 +14,7 @@ from .auth import Allowlist, Quotas, new_nonce, parse_client_features, parse_hel
 from .config import ChannelConfig
 from .frames import (
     ATTACHMENT_UPLOAD_TIMEOUT,
+    DEFAULT_CLIENT_STOP_TIMEOUT,
     ERR_ATTACHMENT_REJECTED,
     ERR_COMMAND_CATALOG_UNAVAILABLE,
     ERR_FILE_UNAVAILABLE,
@@ -78,10 +80,15 @@ class ChannelServer:
         prompt_handler: Optional[PromptHandler] = None,
         *,
         quotas: Optional[Quotas] = None,
+        client_stop_timeout: float = DEFAULT_CLIENT_STOP_TIMEOUT,
     ) -> None:
+        if not _math.isfinite(client_stop_timeout) or client_stop_timeout <= 0:
+            raise ValueError("client_stop_timeout must be positive")
         self.config = config
         self.allowlist = allowlist
         self.prompt_handler = prompt_handler
+        self.client_stop_timeout = client_stop_timeout
+        self.on_client_stop: Optional[Callable[[StreamSession], Any]] = None
         self.model_catalog_provider: Optional[
             Callable[[str, str], Awaitable[Any]]
         ] = None
@@ -103,6 +110,7 @@ class ChannelServer:
         self._uploads: set[str] = set()
         self._connections = 0
         self._closing = False
+        self._stop_event = asyncio.Event()
         self._rejections = 0
         self._last_reject_log = 0.0
         self._handler_binding: Optional[tuple[Any, bool]] = None
@@ -140,6 +148,7 @@ class ChannelServer:
         if host != "127.0.0.1":
             raise ValueError("the ygg listener must bind to 127.0.0.1 only")
         self._closing = False
+        self._stop_event = asyncio.Event()
         self._loop = asyncio.get_running_loop()
         self._server = await asyncio.start_server(
             self._handle_client,
@@ -150,6 +159,7 @@ class ChannelServer:
 
     async def stop(self) -> None:
         self._closing = True
+        self._stop_event.set()
         server, self._server = self._server, None
         if server is not None:
             server.close()
@@ -327,19 +337,78 @@ class ChannelServer:
                 )
         finally:
             input_task.cancel()
-            self._sessions.pop(chat_id, None)
-            self.quotas.release(client_key)
-            if not session.terminal:
-                session.cancel()
-            callback = self.on_session_end
-            if callback is not None:
-                try:
-                    callback(session)
-                except Exception as exc:
-                    logger.debug(
-                        "ygg session-end cleanup failed: %s",
+            await asyncio.gather(input_task, return_exceptions=True)
+            stopped = (
+                session.cancelled and not session.terminal and not self._closing
+            )
+            try:
+                if stopped:
+                    session.cancel()
+                    await self._notify_client_stop(session)
+            finally:
+                if self._sessions.get(chat_id) is session:
+                    self._sessions.pop(chat_id, None)
+                self.quotas.release(client_key)
+                if not session.terminal:
+                    session.cancel()
+                callback = self.on_session_end
+                if callback is not None:
+                    try:
+                        callback(session)
+                    except Exception as exc:
+                        logger.debug(
+                            "ygg session-end cleanup failed: %s",
+                            type(exc).__name__,
+                        )
+
+    async def _notify_client_stop(self, session: StreamSession) -> None:
+        hook = self.on_client_stop
+        if hook is None:
+            return
+        if self._closing:
+            logger.info("ygg audit: client stop hook reason=shutdown")
+            return
+
+        async def _invoke() -> Any:
+            result = hook(session)
+            if inspect.isawaitable(result):
+                return await result
+            return result
+
+        hook_task = asyncio.create_task(_invoke())
+        stop_task = asyncio.create_task(self._stop_event.wait())
+        try:
+            done, _pending = await asyncio.wait(
+                {hook_task, stop_task},
+                timeout=self.client_stop_timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        except asyncio.CancelledError:
+            for task in (hook_task, stop_task):
+                task.cancel()
+            await asyncio.gather(hook_task, stop_task, return_exceptions=True)
+            logger.info("ygg audit: client stop hook reason=cancelled")
+            raise
+        if hook_task in done:
+            stop_task.cancel()
+            await asyncio.gather(stop_task, return_exceptions=True)
+            if hook_task.cancelled():
+                logger.info("ygg audit: client stop hook reason=cancelled")
+            else:
+                exc = hook_task.exception()
+                if exc is not None:
+                    logger.info(
+                        "ygg audit: client stop hook reason=%s",
                         type(exc).__name__,
                     )
+            return
+        for task in (hook_task, stop_task):
+            task.cancel()
+        await asyncio.gather(hook_task, stop_task, return_exceptions=True)
+        if self._stop_event.is_set():
+            logger.info("ygg audit: client stop hook reason=shutdown")
+        else:
+            logger.info("ygg audit: client stop hook reason=timeout")
 
     async def _serve_delete(
         self, writer: Any, client_key: str, session_id: str

@@ -125,6 +125,31 @@ CLARIFY_SKIP_VALUE = "__ygg_clarify_skip__"
 CLARIFY_CANCEL_VALUE = "__ygg_clarify_cancel__"
 TOOL_PREFIX = "ygg_"
 IMAGE_MIME_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
+DEFAULT_CANCEL_TIMEOUT = 5.0
+
+
+class _ActiveTurn:
+    def __init__(
+        self,
+        *,
+        chat_id: str,
+        adapter: Any,
+        source: Any,
+        session_key: Optional[str],
+        event: Any,
+        session: Any,
+    ) -> None:
+        self.chat_id = chat_id
+        self.adapter = adapter
+        self.source = source
+        self.session_key = session_key
+        self.event = event
+        self.session = session
+        self.completed = asyncio.Event()
+        self.processing_started = False
+        self.cancel_started = False
+        self.cancel_done = asyncio.Event()
+        self.cancel_result: Optional[str] = None
 
 
 def _bound_tool_arguments(
@@ -231,6 +256,8 @@ class ChannelService:
             router_buffer_lines=False,
         )
         self.file_offers = files.FileOffers()
+        self._active_turns: dict[str, _ActiveTurn] = {}
+        self.cancel_timeout = DEFAULT_CANCEL_TIMEOUT
 
     @classmethod
     def get(cls) -> "ChannelService":
@@ -396,6 +423,7 @@ class ChannelService:
             server = transport.ChannelServer(config, allowlist, prompt_handler)
             server.on_ui_response = self.resolve_ui_response
             server.on_session_end = self._release_session_state
+            server.on_client_stop = self._on_client_stop
             server.command_catalog_provider = build_command_catalog
             server.file_offer_provider = self.lookup_file_offer
             try:
@@ -412,10 +440,13 @@ class ChannelService:
         async with self._lock:
             self.cancel_all_ui_calls()
             for session in self.core.ui.state.clear_sessions():
+                self._forget_active_turn(session.chat_id, session=session)
                 self.cancel_session_ui_calls(session)
                 self.unbind_ui_session(session)
                 self.router.release(session.chat_id)
                 self.release_tool_tracking(session.chat_id)
+            for chat_id in list(self._active_turns):
+                self._forget_active_turn(chat_id)
             self.core.tools.clear_pending()
             self.file_offers.clear()
             server, self.server = self.server, None
@@ -430,6 +461,181 @@ class ChannelService:
     def lookup_file_offer(self, client_key: str, file_id: str) -> Optional[Any]:
         return self.file_offers.get(client_key, file_id)
 
+    def _remember_active_turn(
+        self,
+        session: transport.StreamSession,
+        adapter: Any,
+        source: Any,
+        event: Any,
+    ) -> _ActiveTurn:
+        turn = _ActiveTurn(
+            chat_id=session.chat_id,
+            adapter=adapter,
+            source=source,
+            session_key=_derive_session_key(adapter, source, event),
+            event=event,
+            session=session,
+        )
+        self._active_turns[session.chat_id] = turn
+        return turn
+
+    def _forget_active_turn(
+        self,
+        chat_id: str,
+        *,
+        session: Any = None,
+        turn: Optional[_ActiveTurn] = None,
+    ) -> None:
+        current = self._active_turns.get(chat_id)
+        if current is None:
+            return
+        if session is not None and current.session is not session:
+            return
+        if turn is not None and current is not turn:
+            return
+        current.completed.set()
+        self._active_turns.pop(chat_id, None)
+
+    def _find_turn_for_event(self, event: Any) -> Optional[_ActiveTurn]:
+        for turn in self._active_turns.values():
+            if turn.event is event:
+                return turn
+        chat_id = _event_chat_id(event)
+        if chat_id:
+            turn = self._active_turns.get(chat_id)
+            if turn is not None and (
+                turn.event is None
+                or getattr(turn.event, "source", None)
+                is getattr(event, "source", None)
+            ):
+                return turn
+        return None
+
+    def mark_processing_started(self, event: Any) -> None:
+        turn = self._find_turn_for_event(event)
+        if turn is not None:
+            turn.processing_started = True
+
+    def mark_processing_completed(self, event: Any, outcome: Any = None) -> None:
+        del outcome
+        turn = self._find_turn_for_event(event)
+        if turn is not None:
+            turn.completed.set()
+
+    async def _on_client_stop(self, session: transport.StreamSession) -> None:
+        self.cancel_session_ui_calls(session)
+        await self.cancel_active_turn(session.chat_id)
+
+    async def cancel_active_turn(self, chat_id: str) -> Optional[str]:
+        """Request cancellation of the active Hermes turn for *chat_id*.
+
+        Bounded and idempotent: concurrent or repeated calls share one
+        cancellation request and wait for the same completion result.
+        """
+        turn = self._active_turns.get(chat_id)
+        if turn is None:
+            return None
+        if turn.cancel_started:
+            if not turn.cancel_done.is_set():
+                try:
+                    await asyncio.wait_for(
+                        turn.cancel_done.wait(), timeout=self.cancel_timeout
+                    )
+                except asyncio.TimeoutError:
+                    pass
+            return turn.cancel_result
+        turn.cancel_started = True
+        if turn.completed.is_set():
+            turn.cancel_result = "completed"
+            turn.cancel_done.set()
+            return turn.cancel_result
+        try:
+            turn.cancel_result = await asyncio.wait_for(
+                self._cancel_turn(turn), timeout=self.cancel_timeout
+            )
+        except asyncio.TimeoutError:
+            logger.info("ygg audit: client stop cancel reason=timeout")
+            turn.cancel_result = "timeout"
+        except asyncio.CancelledError:
+            logger.info("ygg audit: client stop cancel reason=cancelled")
+            turn.cancel_result = "cancelled"
+            raise
+        except Exception as exc:
+            logger.info(
+                "ygg audit: client stop cancel reason=%s", type(exc).__name__
+            )
+            turn.cancel_result = "error"
+        finally:
+            if turn.cancel_result is None:
+                turn.cancel_result = "error"
+            turn.cancel_done.set()
+        return turn.cancel_result
+
+    async def _cancel_turn(self, turn: _ActiveTurn) -> str:
+        if turn.completed.is_set():
+            return "completed"
+        adapter = turn.adapter
+        source = turn.source
+        agent = live_agent(adapter, source)
+        if agent is not None:
+            interrupt = getattr(agent, "interrupt", None)
+            if callable(interrupt):
+                try:
+                    args, kwargs = _interrupt_call_arguments(interrupt)
+                    await _await_if_needed(interrupt(*args, **kwargs))
+                except Exception as exc:
+                    logger.info(
+                        "ygg audit: client stop interrupt reason=%s",
+                        type(exc).__name__,
+                    )
+        session_key = turn.session_key
+        source_chat_id = read_field(source, "chat_id")
+        if not isinstance(source_chat_id, str) or not source_chat_id:
+            source_chat_id = turn.chat_id
+        activity = getattr(adapter, "interrupt_session_activity", None)
+        if session_key and callable(activity):
+            try:
+                await _call_seam(
+                    activity,
+                    (
+                        ((session_key, source_chat_id), {}),
+                        ((session_key,), {"chat_id": source_chat_id}),
+                        ((session_key,), {}),
+                    ),
+                )
+            except Exception as exc:
+                logger.info(
+                    "ygg audit: client stop activity reason=%s",
+                    type(exc).__name__,
+                )
+        if agent is None and session_key:
+            cancel_processing = getattr(
+                adapter, "cancel_session_processing", None
+            )
+            if callable(cancel_processing):
+                try:
+                    await _call_seam(
+                        cancel_processing,
+                        (
+                            (
+                                (session_key,),
+                                {
+                                    "release_guard": True,
+                                    "discard_pending": False,
+                                },
+                            ),
+                            ((session_key,), {}),
+                        ),
+                    )
+                except Exception as exc:
+                    logger.info(
+                        "ygg audit: client stop processing reason=%s",
+                        type(exc).__name__,
+                    )
+        if not turn.completed.is_set():
+            await turn.completed.wait()
+        return "cancelled"
+
     def _release_session_state(self, session: transport.StreamSession) -> None:
         current = (
             self.server.session_for(session.chat_id)
@@ -437,7 +643,10 @@ class ChannelService:
             else None
         )
         if current is None or current is session:
+            self._forget_active_turn(session.chat_id, session=session)
             self.cancel_session_ui_calls(session)
+            self.core.release_turn_state(session.chat_id)
+            self.core.tools.release(session.chat_id, session.chat_id)
             self.unbind_ui_session(session)
             self.router.release(session.chat_id)
             self.release_tool_tracking(session.chat_id)
@@ -659,6 +868,102 @@ def build_session_delete_handler(adapter: Any) -> Optional[Callable[..., Any]]:
     return delete
 
 
+def _event_session_key(event: Any) -> Optional[str]:
+    source = read_field(event, "source")
+    for holder in (event, source):
+        value = read_field(holder, "session_key")
+        if isinstance(value, str) and value:
+            return value
+    metadata = read_field(event, "metadata")
+    if isinstance(metadata, Mapping):
+        value = metadata.get("session_key")
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _event_chat_id(event: Any) -> Optional[str]:
+    source = read_field(event, "source")
+    value = read_field(source, "chat_id") or read_field(event, "chat_id")
+    return value if isinstance(value, str) and value else None
+
+
+def _derive_session_key(
+    adapter: Any, source: Any, event: Any
+) -> Optional[str]:
+    accessor = getattr(adapter, "_source_session_key", None)
+    if callable(accessor):
+        try:
+            value = accessor(source)
+        except Exception:
+            value = None
+        if isinstance(value, str) and value:
+            return value
+    event_accessor = getattr(adapter, "_event_session_key", None)
+    if callable(event_accessor):
+        try:
+            value = event_accessor(event)
+        except Exception:
+            value = None
+        if isinstance(value, str) and value:
+            return value
+    return _event_session_key(event)
+
+
+async def _await_if_needed(value: Any) -> Any:
+    if inspect.isawaitable(value):
+        return await value
+    return value
+
+
+def _interrupt_call_arguments(
+    interrupt: Any,
+) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    try:
+        parameters = inspect.signature(interrupt).parameters
+    except (TypeError, ValueError):
+        return (), {}
+    has_var_kw = any(
+        parameter.kind is inspect.Parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+    positional: list[Any] = []
+    kwargs: dict[str, Any] = {}
+    message = parameters.get("message")
+    if message is not None:
+        if message.kind is inspect.Parameter.POSITIONAL_ONLY:
+            positional.append("")
+        else:
+            kwargs["message"] = ""
+    elif has_var_kw:
+        kwargs["message"] = ""
+    hard_cancel = parameters.get("hard_cancel")
+    if hard_cancel is not None:
+        if hard_cancel.kind is not inspect.Parameter.POSITIONAL_ONLY:
+            kwargs["hard_cancel"] = True
+    elif has_var_kw:
+        kwargs["hard_cancel"] = True
+    return tuple(positional), kwargs
+
+
+async def _call_seam(
+    func: Any, variants: tuple[tuple[tuple[Any, ...], dict[str, Any]], ...]
+) -> Any:
+    try:
+        signature = inspect.signature(func)
+    except (TypeError, ValueError):
+        args, kwargs = variants[0]
+        return await _await_if_needed(func(*args, **kwargs))
+    for args, kwargs in variants:
+        try:
+            signature.bind(*args, **kwargs)
+        except TypeError:
+            continue
+        return await _await_if_needed(func(*args, **kwargs))
+    args, kwargs = variants[0]
+    return await _await_if_needed(func(*args, **kwargs))
+
+
 def build_prompt_handler(
     service: ChannelService, adapter: Any, event_factory: Callable[..., Any]
 ) -> transport.PromptHandler:
@@ -705,6 +1010,7 @@ def build_prompt_handler(
         service.bind_ui_session(session)
         service.bind_ui_session(session, _hermes_session_id(adapter, source))
         session.slash_prompt = prompt.text.lstrip().startswith("/")
+        turn = service._remember_active_turn(session, adapter, source, event)
         try:
             await adapter.handle_message(event)
             # Some Hermes versions assign the durable session id while handling
@@ -713,6 +1019,7 @@ def build_prompt_handler(
                 session, _hermes_session_id(adapter, source)
             )
         except Exception as exc:
+            service._forget_active_turn(session.chat_id, turn=turn)
             logger.error("ygg prompt submission failed (%s)", type(exc).__name__)
             await session.fail(transport.ERR_INTERNAL)
 
@@ -832,6 +1139,29 @@ def build_adapter_class(
             marker = getattr(self, "_mark_disconnected", None)
             if callable(marker):
                 marker()
+
+        async def on_processing_start(self, event: Any) -> None:
+            service.mark_processing_started(event)
+            parent = getattr(super(), "on_processing_start", None)
+            if callable(parent):
+                await _await_if_needed(parent(event))
+
+        async def on_processing_complete(
+            self, event: Any, outcome: Any = None
+        ) -> None:
+            try:
+                parent = getattr(super(), "on_processing_complete", None)
+                if callable(parent):
+                    await _call_seam(
+                        parent,
+                        (
+                            ((event, outcome), {}),
+                            ((event,), {"outcome": outcome}),
+                            ((event,), {}),
+                        ),
+                    )
+            finally:
+                service.mark_processing_completed(event, outcome)
 
     return YggChannelAdapter
 

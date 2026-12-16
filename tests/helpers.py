@@ -16,8 +16,11 @@ class FakeWriter:
     def __init__(self) -> None:
         self.data = bytearray()
         self.closed = False
+        self.fail_writes = False
 
     def write(self, payload: bytes) -> None:
+        if self.fail_writes:
+            raise ConnectionResetError("client closed")
         self.data.extend(payload)
 
     async def drain(self) -> None:
@@ -59,6 +62,47 @@ def hello_frame(private_key: Any, nonce: str) -> dict:
 async def write_frame(writer: Any, frame: dict) -> None:
     writer.write(encode_frame(frame))
     await writer.drain()
+
+
+async def start_exchange(
+    server: Any,
+    private_key: Any,
+    text: str,
+    *,
+    session_id: str = "default",
+    features: tuple[str, ...] = (),
+) -> tuple[Any, Any, FakeWriter]:
+    """Drive one authenticated server exchange over an in-memory stream."""
+    reader = asyncio.StreamReader()
+    writer = FakeWriter()
+    task = asyncio.create_task(server._handle_client(reader, writer))
+    for _ in range(100):
+        if writer.frames():
+            break
+        await asyncio.sleep(0)
+    challenge = writer.frames()[0]
+    assert challenge["type"] == "challenge"
+    hello = hello_frame(private_key, challenge["nonce"])
+    if features:
+        hello["features"] = list(features)
+    reader.feed_data(encode_frame(hello))
+    reader.feed_data(
+        encode_frame(
+            {"type": "prompt", "session_id": session_id, "text": text}
+        )
+    )
+    reader.feed_eof()
+    return task, reader, writer
+
+
+async def wait_until(predicate: Any, timeout: float = 2.0) -> None:
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while loop.time() < deadline:
+        if predicate():
+            return
+        await asyncio.sleep(0.005)
+    raise AssertionError("condition was not met in time")
 
 
 async def read_json(reader: Any, timeout: float = 2.0) -> Optional[dict]:

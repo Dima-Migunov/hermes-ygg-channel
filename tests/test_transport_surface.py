@@ -21,6 +21,7 @@ PUBLIC_NAMES = [
     "ChannelConfig",
     "ChannelServer",
     "ConfigError",
+    "DEFAULT_CLIENT_STOP_TIMEOUT",
     "DEFAULT_LOCAL_PORT",
     "DEFAULT_MAX_CONNECTIONS",
     "DEFAULT_MAX_PROMPTS_PER_CLIENT",
