@@ -13,7 +13,7 @@ import gateway_adapter
 import tools as ygg_tools
 
 from fakes import FakeServer
-from test_gateway_adapter import add_session, make_adapter, make_service
+from test_gateway_adapter import KEY, add_session, make_adapter, make_service
 
 
 class FakeClarifyGateway:
@@ -287,6 +287,93 @@ async def test_send_clarify_cancellation_resolves_gateway(monkeypatch, tmp_path)
     await _wait_until_async(lambda: fake.resolved)
 
     assert fake.resolved == [("clarify-1", "\x00cancelled")]
+
+
+class FakeApprovalGate:
+    """Stand-in for Hermes' `approval.gate` module."""
+
+    def __init__(self) -> None:
+        self.resolved: list[tuple] = []
+        self.observers: list[tuple] = []
+
+    def resolve_gateway_approval_card(
+        self, session_key, choice, request_id, *, actor_id=None
+    ):
+        self.resolved.append((session_key, choice, request_id, actor_id))
+        return 1
+
+    def observe_gateway_settle(self, session_key, request_id, callback):
+        self.observers.append((session_key, request_id, callback))
+        return True
+
+
+async def test_exec_approval_renders_prompt_user_and_resolves_choice(tmp_path):
+    adapter, service, session = _setup(tmp_path)
+    await session.start()
+    gate = FakeApprovalGate()
+    service.core.approval_gateway = lambda: gate
+    prompt = SimpleNamespace(
+        chat_id=session.chat_id,
+        session_key="session-1",
+        text=(
+            "⚠️ Hermes wants to run a command that needs your OK\n\n"
+            "```\nhermes mcp add producthunt https://mcp.producthunt.com/mcp\n```\n\n"
+            "Why it was flagged: Install MCP server 'producthunt'"
+        ),
+        actions=[
+            ("Allow Once", "once", "primary"),
+            ("Allow Session", "session", ""),
+            ("Always Allow", "always", ""),
+            ("Deny", "deny", "danger"),
+        ],
+        request_id="approval-req-1",
+        command="hermes mcp add producthunt https://mcp.producthunt.com/mcp",
+        description="Install MCP server 'producthunt'",
+        smart_denied=False,
+    )
+
+    result = await adapter._send_exec_approval_prompt(prompt)
+
+    assert result.success is True
+    assert result.message_id == "approval-req-1"
+    await _wait_until_async(
+        lambda: any(f.get("type") == "tool_wait" for f in _frames(session))
+    )
+    frames = _frames(session)
+    frame = _tool_frame(frames)
+    wait = _wait_frame(frames)
+    assert frame["arguments"]["question"] == "⚠️ Hermes wants to run a command that needs your OK"
+    buttons = next(
+        component
+        for component in frame["arguments"]["components"]
+        if component["_type"] == "Col"
+    )["children"]
+    assert [
+        (button["label"], button["_action"]["value"]) for button in buttons
+    ] == [
+        ("Allow Once", "once"),
+        ("Allow Session", "session"),
+        ("Always Allow", "always"),
+        ("Deny", "deny"),
+    ]
+    assert service.resolve_ui_response(
+        session,
+        {
+            "request_id": wait["request_id"],
+            "tool_call_id": wait["tool_call_id"],
+            "response_type": "answer",
+            "payload": {"value": "once"},
+        },
+    )
+    await _wait_until_async(lambda: gate.resolved)
+    assert gate.resolved == [("session-1", "once", "approval-req-1", KEY)]
+    await _wait_until_async(
+        lambda: any(
+            f.get("type") == "tool_result"
+            and f.get("tool_call_id") == "approval-req-1"
+            for f in _frames(session)
+        )
+    )
 
 
 def test_register_tools_does_not_shadow_clarify():
