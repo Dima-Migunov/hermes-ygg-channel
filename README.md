@@ -19,8 +19,9 @@ and no `rev`, `tag`, or `branch`. Enabling the plugin resolves that package
 into the workspace; there is no separate shared plugin install or pinned SHA.
 
 ```bash
-hermes plugins install ygg-channel
+hermes plugins install Dima-Migunov/hermes-ygg-channel
 hermes plugins enable ygg-channel
+hermes config set gateway.platforms.ygg.enabled true
 ```
 
 Restart the gateway from a normal shell outside it (or let the host do it) and

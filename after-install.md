@@ -3,6 +3,15 @@
 The plugin is enabled. One step remains, and it is not an action the agent can
 perform from inside the gateway.
 
+## Platform switch
+
+Enable the platform before restarting; without it the plugin loads but the
+Yggdrasil listener and `yggstack` sidecar do not start.
+
+```bash
+hermes config set gateway.platforms.ygg.enabled true
+```
+
 ## Restart is an external action
 
 The gateway restart is performed by the operator or by the host, outside the

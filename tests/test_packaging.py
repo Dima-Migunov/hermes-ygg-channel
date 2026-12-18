@@ -113,7 +113,10 @@ def test_post_install_guide_has_no_agent_restart_instruction():
 def test_readme_documents_the_single_plugin_install_and_update_flow():
     text = (ROOT / "README.md").read_text(encoding="utf-8")
 
-    assert "hermes plugins install ygg-channel" in text
+    assert "hermes plugins install Dima-Migunov/hermes-ygg-channel" in text
+    assert "hermes plugins install ygg-channel" not in text
+    assert "hermes plugins enable ygg-channel" in text
+    assert "hermes config set gateway.platforms.ygg.enabled true" in text
     assert "hermes plugins update ygg-channel" in text
     assert "hermes-channel-common>=0.5" in text
     assert "[tool.uv.sources]" in text
@@ -127,6 +130,7 @@ def test_readme_documents_the_single_plugin_install_and_update_flow():
 def test_after_install_documents_the_single_plugin_dependency_flow():
     text = (ROOT / "after-install.md").read_text(encoding="utf-8")
 
+    assert "hermes config set gateway.platforms.ygg.enabled true" in text
     assert "hermes-channel-common>=0.5" in text
     assert "[tool.uv.sources]" in text
     assert "no separate shared plugin" in text
