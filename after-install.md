@@ -14,6 +14,15 @@ the gateway protects itself from restarting under an active turn. The operator
 or the host performs the restart through the normal host or service-manager
 path.
 
+## Shared library dependency
+
+Installing or enabling this plugin is the only install step: Hermes prepares
+its Python dependencies from `pyproject.toml`, including
+`hermes-channel-common>=0.5`. The shared package resolves from the plugin's
+`[tool.uv.sources]` git source with no `rev`, `tag`, or `branch`.
+There is no separate shared plugin install or pinned SHA. Updating the plugin
+re-resolves the floating shared package.
+
 ## After the restart
 
 1. Open the gateway and run `/ygg_info`. The status should become `ready` and the

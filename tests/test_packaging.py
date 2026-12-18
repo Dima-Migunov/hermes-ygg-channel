@@ -81,6 +81,24 @@ def test_pyproject_declares_runtime_and_test_dependencies():
     assert any(dep.startswith("pytest-asyncio") for dep in test_extra)
 
 
+def test_pyproject_declares_floating_common_dependency():
+    data = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    dependencies = [dep.replace(" ", "") for dep in data["project"]["dependencies"]]
+
+    assert "hermes-channel-common>=0.5" in dependencies
+    assert not any("git+" in dep or dep.startswith("hermes-channel-common@") for dep in dependencies)
+    assert data["tool"]["uv"]["sources"]["hermes-channel-common"] == {
+        "git": "https://github.com/Dima-Migunov/hermes-channel-common.git"
+    }
+
+
+def test_manifest_does_not_require_the_shared_plugin():
+    data = manifest()
+
+    assert "requires_plugins" not in data
+    assert "hermes-channel-common" not in MANIFEST.read_text(encoding="utf-8")
+
+
 def test_post_install_guide_has_no_agent_restart_instruction():
     text = (ROOT / "after-install.md").read_text(encoding="utf-8")
 
@@ -90,3 +108,29 @@ def test_post_install_guide_has_no_agent_restart_instruction():
     for line in text.splitlines():
         stripped = line.strip()
         assert not stripped.startswith("hermes gateway"), stripped
+
+
+def test_readme_documents_the_single_plugin_install_and_update_flow():
+    text = (ROOT / "README.md").read_text(encoding="utf-8")
+
+    assert "hermes plugins install ygg-channel" in text
+    assert "hermes plugins update ygg-channel" in text
+    assert "hermes-channel-common>=0.5" in text
+    assert "[tool.uv.sources]" in text
+    assert "no separate shared plugin" in text
+    assert "no `rev`, `tag`, or `branch`" in text
+    assert "requires_plugins" not in text
+    assert "hermes-channel-common --ref" not in text
+    assert "hermes plugins install Dima-Migunov/hermes-channel-common" not in text
+
+
+def test_after_install_documents_the_single_plugin_dependency_flow():
+    text = (ROOT / "after-install.md").read_text(encoding="utf-8")
+
+    assert "hermes-channel-common>=0.5" in text
+    assert "[tool.uv.sources]" in text
+    assert "no separate shared plugin" in text
+    assert "no `rev`, `tag`, or `branch`" in text
+    assert "requires_plugins" not in text
+    assert "hermes-channel-common --ref" not in text
+    assert "hermes plugins install Dima-Migunov/hermes-channel-common" not in text

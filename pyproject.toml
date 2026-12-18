@@ -1,12 +1,13 @@
 [project]
 name = "ygg-channel"
-version = "0.12.0"
+version = "0.13.0"
 description = "Direct Yggdrasil channel platform plugin for Hermes Agent"
 requires-python = ">=3.10"
 dependencies = [
     # Hermes pins cryptography==50.0.2 with a uv override; a higher floor is
     # unsatisfiable inside the gateway environment and disables the plugin.
     "cryptography>=50.0.2",
+    "hermes-channel-common>=0.5",
 ]
 
 [project.optional-dependencies]
@@ -16,6 +17,9 @@ test = [
     "pytest-asyncio>=1.5",
     "pyyaml>=6.0.4",
 ]
+
+[tool.uv.sources]
+hermes-channel-common = { git = "https://github.com/Dima-Migunov/hermes-channel-common.git" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

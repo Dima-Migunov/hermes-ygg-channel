@@ -12,11 +12,13 @@ with a signed challenge, so the channel does not use TLS on top of the mesh.
 
 ## Installation
 
-Install the shared library plugin first; the channel plugin declares it in
-`requires_plugins`:
+The plugin declares its shared library as a floating Python dependency:
+`hermes-channel-common>=0.5` in `project.dependencies` with
+`[tool.uv.sources] hermes-channel-common = { git = "https://github.com/Dima-Migunov/hermes-channel-common.git" }`
+and no `rev`, `tag`, or `branch`. Enabling the plugin resolves that package
+into the workspace; there is no separate shared plugin install or pinned SHA.
 
 ```bash
-hermes plugins install Dima-Migunov/hermes-channel-common --ref <40-char sha> --yes-deps --enable
 hermes plugins install ygg-channel
 hermes plugins enable ygg-channel
 ```
@@ -25,6 +27,18 @@ Restart the gateway from a normal shell outside it (or let the host do it) and
 check `/ygg_info`. The plugin downloads the pinned `yggstack` binary for the host
 platform, verifies its SHA-256 digest, creates a persistent identity, and starts
 the sidecar. See [after-install.md](after-install.md).
+
+## Updating
+
+```bash
+hermes plugins check-updates
+hermes plugins update ygg-channel
+hermes gateway restart
+```
+
+Updating re-resolves the plugin's Python dependencies, including the floating
+`hermes-channel-common` default-branch source; there is no separate shared
+plugin to update.
 
 ## Settings
 
