@@ -125,6 +125,67 @@ async def test_stream_emits_file_ref_only_when_negotiated():
     assert [frame["type"] for frame in plain.frames()] == ["start", "done"]
 
 
+async def test_stream_emits_preview_and_falls_back_without_it():
+    writer = FakeWriter()
+    session = transport.StreamSession(
+        writer,
+        client_key="ab" * 32,
+        session_id="s1",
+        chat_id="chat",
+        negotiated_features=frozenset({"file-transfer"}),
+    )
+    await session.start()
+    digest = hashlib.sha256(b"x").hexdigest()
+    preview = base64.b64encode(b"\xff\xd8\xff" + b"x" * 61).decode("ascii")
+
+    assert await session.emit_file_ref(
+        "file-1", "photo.png", "image/png", 11, digest, preview
+    )
+    assert await session.emit_file_ref(
+        "file-2", "photo.png", "image/png", 11, digest, "not-base64!"
+    )
+    assert await session.emit_file_ref(
+        "file-3", "photo.png", "image/png", 11, digest, "A" * 40000
+    )
+    await session.finish()
+
+    refs = [frame for frame in writer.frames() if frame["type"] == "file_ref"]
+    assert len(refs) == 3
+    assert refs[0]["preview"] == preview
+    assert refs[0]["sha256"] == digest
+    assert "preview" not in refs[1]
+    assert "preview" not in refs[2]
+    assert refs[1]["sha256"] == refs[2]["sha256"] == digest
+    for frame in refs:
+        assert len(transport.encode_frame(frame)) <= transport.MAX_FILE_REF_BYTES
+
+
+async def test_stream_drops_preview_when_frame_would_exceed_cap(monkeypatch):
+    import transport_core.frames as frames_module
+
+    preview = base64.b64encode(b"\xff\xd8\xff" + b"x" * 2000).decode("ascii")
+    assert len(preview) > 2000
+    monkeypatch.setattr(frames_module, "MAX_FILE_REF_BYTES", 2000)
+    writer = FakeWriter()
+    session = transport.StreamSession(
+        writer,
+        client_key="ab" * 32,
+        session_id="s1",
+        chat_id="chat",
+        negotiated_features=frozenset({"file-transfer"}),
+    )
+    await session.start()
+
+    assert await session.emit_file_ref(
+        "file-1", "photo.png", "image/png", 11, hashlib.sha256(b"x").hexdigest(), preview
+    )
+    await session.finish()
+
+    ref = [frame for frame in writer.frames() if frame["type"] == "file_ref"][0]
+    assert "preview" not in ref
+    assert len(transport.encode_frame(ref)) <= 2000
+
+
 async def test_download_full_and_resumed_offset(tmp_path, client_key):
     content = b"hello world"
     path = tmp_path / "report.txt"

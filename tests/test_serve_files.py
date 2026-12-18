@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from PIL import Image
 
+from hermes_channel_common import preview as preview_module
 import files
 
 
@@ -19,9 +22,11 @@ class Session:
 
     def __init__(self) -> None:
         self.refs = []
+        self.ref_kwargs = []
 
-    async def emit_file_ref(self, *args):
+    async def emit_file_ref(self, *args, **kwargs):
         self.refs.append(args)
+        self.ref_kwargs.append(kwargs)
         return True
 
 
@@ -68,8 +73,101 @@ async def test_serve_files_registers_and_emits_offers(root):
     assert result["ok"] is True
     assert result["offered"][0]["name"] == "report.txt"
     assert service.session.refs and service.session.refs[0][1] == "report.txt"
+    assert service.session.refs[0][2] == "text/plain"
+    assert "preview" not in service.session.ref_kwargs[0]
     file_id = service.session.refs[0][0]
     assert service.file_offers.get(Session.client_key, file_id) is not None
+
+
+async def test_serve_files_image_infers_mime_and_attaches_preview(root):
+    photo = root / "photo.png"
+    Image.new("RGB", (48, 32), (20, 120, 200)).save(photo, format="PNG")
+    service = Service()
+    ctx = Context()
+    files.register_serve_files(ctx, service, root)
+    handler = ctx.tools[0]["handler"]
+
+    result = json.loads(await handler({"paths": ["photo.png"]}, session_id="s"))
+
+    assert result["ok"] is True
+    assert result["offered"] == [
+        {"name": "photo.png", "size": photo.stat().st_size}
+    ]
+    args = service.session.refs[0]
+    assert args[1:4] == ("photo.png", "image/png", photo.stat().st_size)
+    preview = service.session.ref_kwargs[0]["preview"]
+    assert base64.b64decode(preview, validate=True).startswith(b"\xff\xd8\xff")
+    result_text = json.dumps(result)
+    assert preview not in result_text
+    assert args[4] not in result_text
+    assert str(root) not in result_text
+    stored = service.file_offers.get(Session.client_key, args[0])
+    assert stored.mime == "image/png"
+
+
+async def test_serve_files_non_image_uses_default_mime_without_preview(root):
+    target = root / "blob.unknownext"
+    target.write_bytes(b"binary payload")
+    service = Service()
+    ctx = Context()
+    files.register_serve_files(ctx, service, root)
+    handler = ctx.tools[0]["handler"]
+
+    result = json.loads(await handler({"paths": ["blob.unknownext"]}, session_id="s"))
+
+    assert result["ok"] is True
+    args = service.session.refs[0]
+    assert args[2] == "application/octet-stream"
+    assert "preview" not in service.session.ref_kwargs[0]
+    result_text = json.dumps(result)
+    assert args[4] not in result_text
+    assert str(root) not in result_text
+
+
+async def test_serve_files_out_of_limits_images_have_no_preview(root):
+    with (root / "huge.png").open("wb") as handle:
+        handle.truncate(16 * 1024 * 1024 + 1)
+    Image.new("1", (8193, 1)).save(root / "wide.png", format="PNG")
+    service = Service()
+    ctx = Context()
+    files.register_serve_files(ctx, service, root)
+    handler = ctx.tools[0]["handler"]
+
+    result = json.loads(
+        await handler({"paths": ["huge.png", "wide.png"]}, session_id="s")
+    )
+
+    assert result["ok"] is True
+    assert len(result["offered"]) == 2
+    assert all("preview" not in kwargs for kwargs in service.session.ref_kwargs)
+    assert all(args[2] == "image/png" for args in service.session.refs)
+    assert "preview" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("failure", ["none", "raise"])
+async def test_serve_files_preview_failure_still_offers_image(
+    root, monkeypatch, failure
+):
+    photo = root / "photo.png"
+    Image.new("RGB", (32, 32), (180, 60, 40)).save(photo, format="PNG")
+    service = Service()
+    ctx = Context()
+    files.register_serve_files(ctx, service, root)
+    handler = ctx.tools[0]["handler"]
+
+    def fake_preview(path, mime):
+        if failure == "raise":
+            raise RuntimeError("preview exploded")
+        return None
+
+    monkeypatch.setattr(preview_module, "image_preview_base64", fake_preview)
+    result = json.loads(await handler({"paths": ["photo.png"]}, session_id="s"))
+
+    assert result["ok"] is True
+    assert result["offered"] == [{"name": "photo.png", "size": photo.stat().st_size}]
+    assert service.session.refs[0][2] == "image/png"
+    assert "preview" not in service.session.ref_kwargs[0]
+    assert "preview" not in json.dumps(result)
 
 
 async def test_serve_files_rejects_traversal_absolute_and_symlinks(root):

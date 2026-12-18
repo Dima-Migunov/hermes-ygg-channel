@@ -204,13 +204,21 @@ class StreamSession:
         mime: str,
         size: int,
         sha256: Optional[str] = None,
+        preview: Optional[str] = None,
     ) -> bool:
         """Offer one file before the terminal frame; ids are unique per stream."""
         if not self._can_write() or "file-transfer" not in self.negotiated_features:
             return False
         if frame_id in self._file_ref_ids:
             return False
-        frame = file_ref_frame(frame_id, name, mime, size, sha256)
+        frame = None
+        candidates = (preview, None) if preview is not None else (None,)
+        for candidate in candidates:
+            frame = file_ref_frame(
+                frame_id, name, mime, size, sha256, candidate
+            )
+            if frame is not None:
+                break
         if frame is None:
             return False
         if not await self._write(frame):

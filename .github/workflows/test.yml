@@ -19,7 +19,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install cryptography pytest pytest-asyncio pyyaml
+          python -m pip install cryptography Pillow pytest pytest-asyncio pyyaml
       - name: Test
         run: python3 -m pytest -q
       - name: Compile

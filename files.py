@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import mimetypes
 import os
 import secrets
 import time
@@ -11,6 +12,8 @@ from collections import OrderedDict
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Optional
+
+from hermes_channel_common import preview as _preview
 
 try:
     from . import transport
@@ -39,6 +42,7 @@ MAX_SERVE_PATHS = 10
 MAX_CAPTION = 2000
 MAX_OFFERS_PER_CLIENT = 32
 OFFER_TTL_SECONDS = 15 * 60.0
+MIME_DEFAULT = "application/octet-stream"
 
 _SERVE_FILES_SCHEMA = {
     "name": SERVE_FILES_TOOL_NAME,
@@ -141,6 +145,26 @@ def _safe_path(root: Path, value: Any) -> Optional[Path]:
     return resolved
 
 
+def _guess_mime(name: str) -> str:
+    guessed, _ = mimetypes.guess_type(name)
+    if not guessed:
+        return MIME_DEFAULT
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in guessed):
+        return MIME_DEFAULT
+    return guessed[:255] or MIME_DEFAULT
+
+
+async def _preview_for(path: Path, mime: str) -> Optional[str]:
+    """Bounded JPEG preview for supported raster images; failures omit it."""
+    try:
+        if mime not in _preview.SUPPORTED_PREVIEW_MIMES:
+            return None
+        preview = await asyncio.to_thread(_preview.image_preview_base64, path, mime)
+    except Exception:
+        return None
+    return preview if isinstance(preview, str) and preview else None
+
+
 async def _offer_paths(
     service: Any,
     session: Any,
@@ -167,19 +191,26 @@ async def _offer_paths(
             digest = await asyncio.to_thread(_sha256_file, path)
         except OSError:
             return results.error("unreadable")
+        mime = _guess_mime(path.name)
+        preview = await _preview_for(path, mime)
         file_id = secrets.token_hex(12)
         offer = SimpleNamespace(
             id=file_id,
             path=path,
             name=path.name,
-            mime="application/octet-stream",
+            mime=mime,
             size=size,
             sha256=digest,
         )
         service.file_offers.add(session.client_key, offer)
-        emitted = await session.emit_file_ref(
-            file_id, path.name, offer.mime, size, digest
-        )
+        if preview:
+            emitted = await session.emit_file_ref(
+                file_id, path.name, mime, size, digest, preview=preview
+            )
+        else:
+            emitted = await session.emit_file_ref(
+                file_id, path.name, mime, size, digest
+            )
         if not emitted:
             return results.error("unsupported")
         offered.append({"name": path.name, "size": size})

@@ -7,6 +7,8 @@ without the gateway stack.
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import json
 import logging
 import re
@@ -74,6 +76,7 @@ MAX_FILE_REF_BYTES = 64 * 1024
 FILE_REF_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 FILE_REF_NAME_MAX = 255
 FILE_REF_MIME_MAX = 255
+FILE_REF_PREVIEW_MAX_CHARS = 32768
 FILE_DATA_CHUNK_BYTES = 36 * 1024
 FILE_BINARY_CHUNK_BYTES = 256 * 1024
 FILE_DOWNLOAD_IDLE_TIMEOUT = 30.0
@@ -452,6 +455,22 @@ def _valid_file_name(name: Any) -> bool:
     return not any(ord(char) < 32 or ord(char) == 127 for char in name)
 
 
+def _valid_file_preview(preview: Any) -> bool:
+    if not isinstance(preview, str) or not preview:
+        return False
+    if len(preview) > FILE_REF_PREVIEW_MAX_CHARS:
+        return False
+    if any(character.isspace() for character in preview):
+        return False
+    try:
+        decoded = base64.b64decode(preview, validate=True)
+    except (binascii.Error, ValueError):
+        return False
+    if not decoded:
+        return False
+    return base64.b64encode(decoded).decode("ascii") == preview
+
+
 def validate_file_ref(frame: Any) -> bool:
     """Validate a ``file_ref`` frame against the protocol field table."""
     if not isinstance(frame, dict) or frame.get("type") != "file_ref":
@@ -477,6 +496,8 @@ def validate_file_ref(frame: Any) -> bool:
         not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
     ):
         return False
+    if "preview" in frame and not _valid_file_preview(frame["preview"]):
+        return False
     try:
         return len(encode_frame(frame)) <= MAX_FILE_REF_BYTES
     except (TypeError, ValueError):
@@ -484,7 +505,12 @@ def validate_file_ref(frame: Any) -> bool:
 
 
 def file_ref_frame(
-    frame_id: str, name: str, mime: str, size: int, sha256: Optional[str] = None
+    frame_id: str,
+    name: str,
+    mime: str,
+    size: int,
+    sha256: Optional[str] = None,
+    preview: Optional[str] = None,
 ) -> Optional[dict]:
     """One bounded ``file_ref`` frame, or None when it cannot be sent safely."""
     frame: dict = {
@@ -496,6 +522,8 @@ def file_ref_frame(
     }
     if sha256 is not None:
         frame["sha256"] = sha256
+    if preview is not None:
+        frame["preview"] = preview
     return frame if validate_file_ref(frame) else None
 
 

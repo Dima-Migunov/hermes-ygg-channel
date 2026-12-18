@@ -189,7 +189,7 @@ Recognized features:
 | `generative-ui` | The server may emit `tool` frames. |
 | `ui-control` | UI `tool`, `tool_wait`, `tool_result`, and `ui_response` frames may use 256 KiB. |
 | `session-delete` | The `delete_session` request is available. |
-| `file-transfer` | The server may emit `file_ref` offers and serve `file_get` downloads. |
+| `file-transfer` | The server may emit `file_ref` offers (inferred MIME types and optional bounded image previews) and serve `file_get` downloads. |
 | `file-transfer-binary` | Downloads use the binary mode below instead of base64 `file_data` frames. Advertised only while file serving is available. |
 
 ### Model catalog
@@ -327,6 +327,15 @@ terminal frame:
 ```json
 {"type":"file_ref","id":"file-1","name":"report.txt","mime":"text/plain","size":11,"sha256":"<64 hex>"}
 ```
+
+`serve_files` infers each offer's `mime` from the file name (default
+`application/octet-stream`). For PNG, JPEG, GIF, or WebP images within the
+shared preview limits, `file_ref` may also carry an optional `preview`: a
+standard-base64 JPEG thumbnail of at most 32768 characters generated off the
+event loop through `hermes-channel-common`. If preview generation fails, the
+preview is invalid, or adding it would exceed the 64 KiB line cap, the server
+omits `preview` and still sends the offer and digest. Tool results contain
+only the offered names and sizes, never preview bytes, host paths, or digests.
 
 Nothing is transferred until the client asks. A download uses a dedicated
 connection, completes the signed hello, and sends one request:

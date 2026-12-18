@@ -53,6 +53,7 @@ PUBLIC_NAMES = [
     "FILE_REF_ID_RE",
     "FILE_REF_MIME_MAX",
     "FILE_REF_NAME_MAX",
+    "FILE_REF_PREVIEW_MAX_CHARS",
     "FrameTooLarge",
     "HelloError",
     "Iterable",

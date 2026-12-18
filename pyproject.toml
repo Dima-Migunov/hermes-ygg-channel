@@ -1,6 +1,6 @@
 [project]
 name = "ygg-channel"
-version = "0.10.2"
+version = "0.11.0"
 description = "Direct Yggdrasil channel platform plugin for Hermes Agent"
 requires-python = ">=3.10"
 dependencies = [
@@ -11,6 +11,7 @@ dependencies = [
 
 [project.optional-dependencies]
 test = [
+    "Pillow>=12.0",
     "pytest>=9.2",
     "pytest-asyncio>=1.5",
     "pyyaml>=6.0.4",
