@@ -10,7 +10,7 @@ provides_tools:
   - ygg_serve_files
 provides_hooks:
   - pre_tool_call
-version: 0.11.0
+version: 0.12.0
 description: >
   Direct Yggdrasil channel for Hermes Agent. The plugin provisions and
   supervises a userspace yggstack node, exposes a loopback listener on the
