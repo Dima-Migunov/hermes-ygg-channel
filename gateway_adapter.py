@@ -101,6 +101,14 @@ from hermes_channel_common.tool_stream import (
 )
 from hermes_channel_common import ui_sessions as _ui_sessions_module
 
+try:
+    from hermes_channel_common.managed_files import ManagedFiles
+    _MANAGED_FILES_IMPORT_ERROR = None
+except Exception as exc:
+    ManagedFiles = None
+    _MANAGED_FILES_IMPORT_ERROR = type(exc).__name__
+_DEFAULT_MANAGED_FILES = ManagedFiles
+
 _base_tool_name = base_tool_name
 _DEFERRED_UI_WRITES = _ui_sessions_module._DEFERRED_WRITES
 
@@ -431,6 +439,7 @@ class ChannelService:
             server.command_catalog_provider = build_command_catalog
             server.file_offer_provider = self.lookup_file_offer
             try:
+                server.managed_files_handler = build_managed_files_handler(config)
                 await server.start()
             except BaseException:
                 await manager.stop()
@@ -654,6 +663,45 @@ class ChannelService:
             self.unbind_ui_session(session)
             self.router.release(session.chat_id)
             self.release_tool_tracking(session.chat_id)
+
+
+def _served_files_root(
+    config: Optional[transport.ChannelConfig],
+) -> Optional[Path]:
+    if config is not None and getattr(config, "files_dir", None) is not None:
+        return files.files_dir_from_env(
+            {"HERMES_YGG_FILES_DIR": str(config.files_dir)}
+        )
+    return files.files_dir_from_env()
+
+
+def build_managed_files_handler(
+    config: Optional[transport.ChannelConfig] = None,
+) -> Optional[Any]:
+    """Build the shared managed-files service; failures leave it unset."""
+    if ManagedFiles is None:
+        logger.info(
+            "ygg managed files unavailable (%s)",
+            _MANAGED_FILES_IMPORT_ERROR or "ImportError",
+        )
+        return None
+    try:
+        from hermes_channel_common.managed_files import ManagedFiles as service_cls
+    except Exception as exc:
+        logger.info("ygg managed files unavailable (%s)", type(exc).__name__)
+        return None
+    if ManagedFiles is not _DEFAULT_MANAGED_FILES:
+        service_cls = ManagedFiles
+    try:
+        return service_cls.from_environment(
+            served_root=_served_files_root(config)
+        )
+    except Exception as exc:
+        reason = getattr(exc, "code", None)
+        if not isinstance(reason, str) or not reason:
+            reason = type(exc).__name__
+        logger.info("ygg managed files unavailable (%s)", reason)
+        return None
 
 
 def format_info(service: ChannelService) -> str:

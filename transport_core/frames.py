@@ -11,6 +11,7 @@ import base64
 import binascii
 import json
 import logging
+import math
 import re
 import sys
 from datetime import datetime
@@ -70,6 +71,16 @@ ERR_ATTACHMENT_TOO_LARGE = "attachment_too_large"
 ERR_ATTACHMENT_REJECTED = "attachment_rejected"
 ERR_FILE_UNAVAILABLE = "file_unavailable"
 ERR_SESSION_DELETE_UNAVAILABLE = "session_delete_unavailable"
+ERR_MANAGED_FILES_UNAVAILABLE = "managed_files_unavailable"
+ERR_INVALID_PATH = "invalid_path"
+ERR_PATH_FORBIDDEN = "path_forbidden"
+ERR_NOT_FOUND = "not_found"
+ERR_NOT_A_FILE = "not_a_file"
+ERR_NOT_A_DIRECTORY = "not_a_directory"
+ERR_CONFLICT = "conflict"
+ERR_DIRECTORY_NOT_EMPTY = "directory_not_empty"
+ERR_FILE_TOO_LARGE = "file_too_large"
+ERR_IO_ERROR = "io_error"
 
 MAX_FILE_OFFER_BYTES = 256 * 1024 * 1024 * 1024
 MAX_FILE_REF_BYTES = 64 * 1024
@@ -130,7 +141,42 @@ ERROR_VALUES = frozenset(
         ERR_ATTACHMENT_REJECTED,
         ERR_FILE_UNAVAILABLE,
         ERR_SESSION_DELETE_UNAVAILABLE,
+        ERR_MANAGED_FILES_UNAVAILABLE,
+        ERR_INVALID_PATH,
+        ERR_PATH_FORBIDDEN,
+        ERR_NOT_FOUND,
+        ERR_NOT_A_FILE,
+        ERR_NOT_A_DIRECTORY,
+        ERR_CONFLICT,
+        ERR_DIRECTORY_NOT_EMPTY,
+        ERR_FILE_TOO_LARGE,
+        ERR_IO_ERROR,
     }
+)
+
+MANAGED_FILES_ERROR_CODES = frozenset(
+    {
+        ERR_INVALID_PATH,
+        ERR_PATH_FORBIDDEN,
+        ERR_NOT_FOUND,
+        ERR_NOT_A_FILE,
+        ERR_NOT_A_DIRECTORY,
+        ERR_CONFLICT,
+        ERR_DIRECTORY_NOT_EMPTY,
+        ERR_FILE_TOO_LARGE,
+        ERR_IO_ERROR,
+    }
+)
+
+MANAGED_FILES_FEATURE = "managed-files"
+MAX_MANAGED_FILE_BYTES = 100 * 1024 * 1024
+MAX_FILES_FRAME_BYTES = 256 * 1024
+MAX_FILES_LISTING_ENTRIES = 1000
+FILES_STREAM_CHUNK_BYTES = 256 * 1024
+FILES_TRANSFER_IDLE_TIMEOUT = 30.0
+MAX_FILES_PATH_BYTES = 4096
+MANAGED_FILES_REQUEST_TYPES = frozenset(
+    {"files_list", "files_read", "files_upload", "files_mkdir", "files_delete"}
 )
 
 PUBLIC_KEY_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -148,6 +194,7 @@ SERVER_FEATURES = (
     "session-delete",
     "file-transfer",
     "file-transfer-binary",
+    MANAGED_FILES_FEATURE,
 )
 MAX_CLIENT_FEATURES = 64
 
@@ -590,6 +637,390 @@ def file_get_from_frame(frame: dict) -> Optional[tuple[str, int]]:
 def parse_file_get(raw: bytes) -> Optional[tuple[str, int]]:
     """Return ``(file_id, offset)`` for a ``file_get`` frame, else None."""
     return file_get_from_frame(decode_frame(raw))
+
+
+def _files_path_text(value: Any) -> Optional[str]:
+    if not isinstance(value, str) or not value or "\x00" in value:
+        return None
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    if len(encoded) > MAX_FILES_PATH_BYTES:
+        return None
+    return value
+
+
+def _parse_files_request_path(frame: dict, *, optional: bool) -> Optional[str]:
+    if "path" not in frame:
+        if optional:
+            return None
+        raise PromptError(ERR_INVALID_PROMPT)
+    value = frame["path"]
+    if not isinstance(value, str):
+        raise PromptError(ERR_INVALID_PROMPT)
+    try:
+        encoded = value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise PromptError(ERR_INVALID_PATH) from None
+    if b"\x00" in encoded or len(encoded) > MAX_FILES_PATH_BYTES:
+        raise PromptError(ERR_INVALID_PATH)
+    return value
+
+
+def files_request_from_frame(frame: Any) -> Optional[dict]:
+    """Parse one decoded managed-files request, or None for other frames."""
+    if not isinstance(frame, dict):
+        raise PromptError(ERR_INVALID_PROMPT)
+    frame_type = frame.get("type")
+    if not isinstance(frame_type, str):
+        raise PromptError(ERR_INVALID_PROMPT)
+    if frame_type not in MANAGED_FILES_REQUEST_TYPES:
+        if frame_type.startswith("files_"):
+            raise PromptError(ERR_INVALID_PROMPT)
+        return None
+    if frame_type == "files_list":
+        path = _parse_files_request_path(frame, optional=True)
+        return {"type": frame_type, "path": path}
+    path = _parse_files_request_path(frame, optional=False)
+    if frame_type == "files_read":
+        return {"type": frame_type, "path": path}
+    if frame_type == "files_mkdir":
+        return {"type": frame_type, "path": path}
+    if frame_type == "files_upload":
+        if "size" not in frame:
+            raise PromptError(ERR_INVALID_PROMPT)
+        size = frame["size"]
+        if type(size) is not int or size <= 0:
+            raise PromptError(ERR_INVALID_PROMPT)
+        if size > MAX_MANAGED_FILE_BYTES:
+            raise PromptError(ERR_FILE_TOO_LARGE)
+        return {"type": frame_type, "path": path, "size": size}
+    recursive = frame.get("recursive")
+    if not isinstance(recursive, bool):
+        raise PromptError(ERR_INVALID_PROMPT)
+    return {"type": frame_type, "path": path, "recursive": recursive}
+
+
+def parse_files_request(raw: bytes) -> Optional[dict]:
+    """Parse one newline-free managed-files request line, or None."""
+    if len(raw) > MAX_FRAME_BYTES:
+        raise PromptError(ERR_PROMPT_TOO_LARGE, "files request exceeds the size limit")
+    return files_request_from_frame(decode_frame(raw))
+
+
+def _encoded_fits(frame: Any, limit: int) -> bool:
+    try:
+        return len(encode_frame(frame)) <= limit
+    except (TypeError, ValueError):
+        return False
+
+
+def _json_byte_len(value: Any) -> Optional[int]:
+    try:
+        return len(
+            json.dumps(
+                value, separators=(",", ":"), ensure_ascii=False
+            ).encode("utf-8")
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+def _valid_mime_type(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and bool(value)
+        and not any(ord(char) < 32 or ord(char) == 127 for char in value)
+    )
+
+
+def _clean_files_entry(entry: Any) -> Optional[dict]:
+    if not isinstance(entry, dict):
+        return None
+    if not all(
+        key in entry
+        for key in ("name", "path", "is_directory", "size", "mtime", "mime_type")
+    ):
+        return None
+    name = entry.get("name")
+    path = _files_path_text(entry.get("path"))
+    is_directory = entry.get("is_directory")
+    size = entry.get("size")
+    mtime = entry.get("mtime")
+    mime_type = entry.get("mime_type")
+    if not isinstance(name, str) or not name or "\x00" in name:
+        return None
+    if path is None or not isinstance(is_directory, bool):
+        return None
+    if size is not None and (
+        type(size) is not int or size < 0
+    ):
+        return None
+    if mtime is not None and (
+        isinstance(mtime, bool)
+        or not isinstance(mtime, (int, float))
+        or not math.isfinite(mtime)
+    ):
+        return None
+    if mime_type is not None and not _valid_mime_type(mime_type):
+        return None
+    cleaned = {
+        "name": name,
+        "path": path,
+        "is_directory": is_directory,
+        "size": size,
+        "mtime": mtime,
+        "mime_type": mime_type,
+    }
+    if "broken_link" in entry:
+        broken = entry["broken_link"]
+        if not isinstance(broken, bool):
+            return None
+        cleaned["broken_link"] = broken
+    return cleaned
+
+
+def _clean_files_root(root: Any) -> Optional[dict]:
+    if not isinstance(root, dict):
+        return None
+    label = root.get("label")
+    path = _files_path_text(root.get("path"))
+    if not isinstance(label, str) or not label or "\x00" in label:
+        return None
+    if path is None:
+        return None
+    return {"label": label, "path": path}
+
+
+def _files_listing_fields(listing: Any) -> Optional[dict]:
+    if not isinstance(listing, dict):
+        return None
+    if not all(
+        key in listing
+        for key in ("path", "parent", "can_change_path", "roots", "entries")
+    ):
+        return None
+    path = _files_path_text(listing.get("path"))
+    if path is None:
+        return None
+    parent = listing.get("parent")
+    if parent is not None:
+        parent = _files_path_text(parent)
+        if parent is None:
+            return None
+    can_change_path = listing.get("can_change_path")
+    if not isinstance(can_change_path, bool):
+        return None
+    raw_roots = listing.get("roots")
+    if not isinstance(raw_roots, (list, tuple)):
+        return None
+    roots = []
+    for raw_root in raw_roots:
+        root = _clean_files_root(raw_root)
+        if root is None:
+            return None
+        roots.append(root)
+    if not roots:
+        return None
+    if "truncated" in listing and not isinstance(listing["truncated"], bool):
+        return None
+    raw_entries = listing.get("entries")
+    if not isinstance(raw_entries, (list, tuple)):
+        return None
+    return {
+        "path": path,
+        "parent": parent,
+        "can_change_path": can_change_path,
+        "roots": roots,
+        "raw_entries": raw_entries,
+    }
+
+
+def files_list_frame(listing: Any) -> Optional[dict]:
+    """Bounded ``files_list`` frame, or None when the listing is malformed."""
+    fields = _files_listing_fields(listing)
+    if fields is None:
+        return None
+    raw_entries = fields.pop("raw_entries")
+    input_truncated = listing.get("truncated") is True
+    entries: list[dict] = []
+    for raw_entry in raw_entries:
+        cleaned = _clean_files_entry(raw_entry)
+        if cleaned is None:
+            return None
+        entries.append(cleaned)
+    base = {"type": "files_list", **fields, "entries": []}
+    try:
+        base_len = len(encode_frame(base))
+    except (TypeError, ValueError):
+        return None
+    if base_len > MAX_FILES_FRAME_BYTES:
+        return None
+    max_count = min(len(entries), MAX_FILES_LISTING_ENTRIES)
+    entry_lens: list[int] = []
+    for entry in entries[:max_count]:
+        length = _json_byte_len(entry)
+        if length is None:
+            return None
+        entry_lens.append(length)
+    total_cost = sum(entry_lens) + max(max_count - 1, 0)
+    if (
+        not input_truncated
+        and max_count == len(entries)
+        and base_len + total_cost <= MAX_FILES_FRAME_BYTES
+    ):
+        selected = entries
+        truncated = False
+    else:
+        truncated = True
+        budget = MAX_FILES_FRAME_BYTES - base_len - 17
+        if budget < 0:
+            return None
+        selected = []
+        used = 0
+        for entry, length in zip(entries[:max_count], entry_lens):
+            cost = length + (1 if selected else 0)
+            if used + cost > budget:
+                break
+            selected.append(entry)
+            used += cost
+    frame = {"type": "files_list", **fields, "entries": selected}
+    if truncated:
+        frame["truncated"] = True
+    try:
+        if len(encode_frame(frame)) > MAX_FILES_FRAME_BYTES:
+            return None
+    except (TypeError, ValueError):
+        return None
+    return frame
+
+
+def validate_files_list(frame: Any) -> bool:
+    """Validate a ``files_list`` frame against the protocol bounds."""
+    if not isinstance(frame, dict) or frame.get("type") != "files_list":
+        return False
+    fields = _files_listing_fields(frame)
+    if fields is None:
+        return False
+    entries = fields.pop("raw_entries")
+    if len(entries) > MAX_FILES_LISTING_ENTRIES:
+        return False
+    for entry in entries:
+        if _clean_files_entry(entry) is None:
+            return False
+    if "truncated" in frame and not isinstance(frame["truncated"], bool):
+        return False
+    return _encoded_fits(frame, MAX_FILES_FRAME_BYTES)
+
+
+def files_read_start_frame(
+    path: Any, name: Any, size: Any, mime_type: Any
+) -> Optional[dict]:
+    """``files_read_start`` header for a readable file, or None."""
+    path_text = _files_path_text(path)
+    if path_text is None:
+        return None
+    if not isinstance(name, str) or not name or "\x00" in name:
+        return None
+    if type(size) is not int or not 0 <= size <= MAX_MANAGED_FILE_BYTES:
+        return None
+    if not _valid_mime_type(mime_type):
+        return None
+    frame = {
+        "type": "files_read_start",
+        "path": path_text,
+        "name": name,
+        "size": size,
+        "mime_type": mime_type,
+    }
+    return frame if _encoded_fits(frame, MAX_FRAME_BYTES) else None
+
+
+def validate_files_read_start(frame: Any) -> bool:
+    if not isinstance(frame, dict) or frame.get("type") != "files_read_start":
+        return False
+    return (
+        files_read_start_frame(
+            frame.get("path"),
+            frame.get("name"),
+            frame.get("size"),
+            frame.get("mime_type"),
+        )
+        is not None
+        and _encoded_fits(frame, MAX_FRAME_BYTES)
+    )
+
+
+def files_upload_ready_frame(path: Any) -> Optional[dict]:
+    path_text = _files_path_text(path)
+    if path_text is None:
+        return None
+    frame = {"type": "files_upload_ready", "path": path_text}
+    return frame if _encoded_fits(frame, MAX_FRAME_BYTES) else None
+
+
+def validate_files_upload_ready(frame: Any) -> bool:
+    if not isinstance(frame, dict) or frame.get("type") != "files_upload_ready":
+        return False
+    return _files_path_text(frame.get("path")) is not None and _encoded_fits(
+        frame, MAX_FRAME_BYTES
+    )
+
+
+def _entry_frame_frame(
+    frame_type: str, path: Any, entry: Any
+) -> Optional[dict]:
+    path_text = _files_path_text(path)
+    cleaned = _clean_files_entry(entry)
+    if path_text is None or cleaned is None:
+        return None
+    frame = {"type": frame_type, "path": path_text, "entry": cleaned}
+    return frame if _encoded_fits(frame, MAX_FRAME_BYTES) else None
+
+
+def _validate_entry_frame(frame: Any, frame_type: str) -> bool:
+    if not isinstance(frame, dict) or frame.get("type") != frame_type:
+        return False
+    if _files_path_text(frame.get("path")) is None:
+        return False
+    if "entry" not in frame or _clean_files_entry(frame["entry"]) is None:
+        return False
+    return _encoded_fits(frame, MAX_FRAME_BYTES)
+
+
+def files_upload_frame(path: Any, entry: Any) -> Optional[dict]:
+    return _entry_frame_frame("files_upload", path, entry)
+
+
+def validate_files_upload(frame: Any) -> bool:
+    return _validate_entry_frame(frame, "files_upload")
+
+
+def files_mkdir_frame(path: Any, entry: Any) -> Optional[dict]:
+    return _entry_frame_frame("files_mkdir", path, entry)
+
+
+def validate_files_mkdir(frame: Any) -> bool:
+    return _validate_entry_frame(frame, "files_mkdir")
+
+
+def files_delete_frame(path: Any, deleted: Any = True) -> Optional[dict]:
+    path_text = _files_path_text(path)
+    if path_text is None or deleted is not True:
+        return None
+    frame = {"type": "files_delete", "path": path_text, "deleted": True}
+    return frame if _encoded_fits(frame, MAX_FRAME_BYTES) else None
+
+
+def validate_files_delete(frame: Any) -> bool:
+    if not isinstance(frame, dict) or frame.get("type") != "files_delete":
+        return False
+    if frame.get("deleted") is not True:
+        return False
+    return files_delete_frame(frame.get("path")) is not None and _encoded_fits(
+        frame, MAX_FRAME_BYTES
+    )
 
 
 def parse_ui_response(raw: bytes) -> Optional[dict]:

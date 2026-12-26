@@ -17,19 +17,30 @@ from .frames import (
     DEFAULT_CLIENT_STOP_TIMEOUT,
     ERR_ATTACHMENT_REJECTED,
     ERR_COMMAND_CATALOG_UNAVAILABLE,
+    ERR_FILE_TOO_LARGE,
     ERR_FILE_UNAVAILABLE,
     ERR_INTERNAL,
     ERR_INVALID_PROMPT,
+    ERR_IO_ERROR,
+    ERR_MANAGED_FILES_UNAVAILABLE,
     ERR_PROMPT_TOO_LARGE,
     ERR_SESSION_BUSY,
     ERR_SESSION_DELETE_UNAVAILABLE,
     ERR_TIMEOUT,
     ERR_TOO_MANY_CONNECTIONS,
+    ERROR_VALUES,
+    FILES_STREAM_CHUNK_BYTES,
+    FILES_TRANSFER_IDLE_TIMEOUT,
     FILE_BINARY_CHUNK_BYTES,
     FILE_DATA_CHUNK_BYTES,
     FILE_DOWNLOAD_IDLE_TIMEOUT,
+    MANAGED_FILES_ERROR_CODES,
+    MANAGED_FILES_FEATURE,
+    MANAGED_FILES_REQUEST_TYPES,
+    MAX_FILES_FRAME_BYTES,
     MAX_FRAME_BYTES,
     MAX_FILE_OFFER_BYTES,
+    MAX_MANAGED_FILE_BYTES,
     MAX_UI_FRAME_BYTES,
     REQUEST_TIMEOUT,
     REJECTION_LOG_INTERVAL,
@@ -44,6 +55,13 @@ from .frames import (
     error_frame,
     file_data_start_frame,
     file_get_from_frame,
+    files_delete_frame,
+    files_list_frame,
+    files_mkdir_frame,
+    files_read_start_frame,
+    files_request_from_frame,
+    files_upload_frame,
+    files_upload_ready_frame,
     hello_frame,
     live,
     models_frame,
@@ -81,12 +99,14 @@ class ChannelServer:
         *,
         quotas: Optional[Quotas] = None,
         client_stop_timeout: float = DEFAULT_CLIENT_STOP_TIMEOUT,
+        managed_files_handler: Optional[Any] = None,
     ) -> None:
         if not _math.isfinite(client_stop_timeout) or client_stop_timeout <= 0:
             raise ValueError("client_stop_timeout must be positive")
         self.config = config
         self.allowlist = allowlist
         self.prompt_handler = prompt_handler
+        self.managed_files_handler = managed_files_handler
         self.client_stop_timeout = client_stop_timeout
         self.on_client_stop: Optional[Callable[[StreamSession], Any]] = None
         self.model_catalog_provider: Optional[
@@ -131,6 +151,8 @@ class ChannelServer:
             available.discard("session-delete")
         if self.file_offer_provider is None:
             available.discard("file-transfer-binary")
+        if self.managed_files_handler is None:
+            available.discard(MANAGED_FILES_FEATURE)
         return [feature for feature in SERVER_FEATURES if feature in available]
 
     @property
@@ -549,6 +571,268 @@ class ChannelServer:
         finally:
             handle.close()
 
+    @staticmethod
+    def _managed_failure_code(exc: Exception) -> str:
+        code = getattr(exc, "code", None)
+        if isinstance(code, str) and code in MANAGED_FILES_ERROR_CODES:
+            return code
+        if isinstance(exc, OSError):
+            return ERR_IO_ERROR
+        return ERR_INTERNAL
+
+    @staticmethod
+    def _managed_value(value: Any, name: str) -> Any:
+        if isinstance(value, dict):
+            return value.get(name)
+        return getattr(value, name, None)
+
+    async def _write_managed(self, writer: Any, payload: bytes) -> bool:
+        """Write managed-files bytes, aborting after the idle timeout."""
+        try:
+            writer.write(payload)
+            await asyncio.wait_for(
+                writer.drain(),
+                live("FILES_TRANSFER_IDLE_TIMEOUT", FILES_TRANSFER_IDLE_TIMEOUT),
+            )
+        except (ConnectionError, OSError, TimeoutError, asyncio.TimeoutError):
+            return False
+        return True
+
+    async def _abort_upload(self, upload: Any) -> None:
+        abort = getattr(upload, "abort", None)
+        if not callable(abort):
+            return
+        try:
+            await asyncio.to_thread(abort)
+        except Exception:
+            pass
+
+    async def _serve_managed_files(
+        self, frame: dict, writer: Any, lines: LineReader
+    ) -> None:
+        try:
+            request = files_request_from_frame(frame)
+        except PromptError as exc:
+            code = exc.args[0] if exc.args else ERR_INVALID_PROMPT
+            if code not in ERROR_VALUES:
+                code = ERR_INVALID_PROMPT
+            await self._send(writer, error_frame(code))
+            return
+        if request is None:
+            await self._send(writer, error_frame(ERR_INVALID_PROMPT))
+            return
+        handler = self.managed_files_handler
+        if handler is None:
+            await self._send(writer, error_frame(ERR_MANAGED_FILES_UNAVAILABLE))
+            return
+        request_type = request["type"]
+        if request_type == "files_list":
+            await self._serve_files_list(writer, handler, request["path"])
+        elif request_type == "files_mkdir":
+            await self._serve_files_mkdir(writer, handler, request["path"])
+        elif request_type == "files_delete":
+            await self._serve_files_delete(
+                writer, handler, request["path"], request["recursive"]
+            )
+        elif request_type == "files_read":
+            await self._serve_files_read(writer, handler, request["path"])
+        elif request_type == "files_upload":
+            await self._serve_files_upload(
+                writer, handler, lines, request["path"], request["size"]
+            )
+
+    async def _serve_files_list(
+        self, writer: Any, handler: Any, path: Optional[str]
+    ) -> None:
+        def list_and_build() -> Any:
+            listing = handler.list_directory(path)
+            return files_list_frame(listing)
+
+        try:
+            response = await asyncio.to_thread(list_and_build)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await self._send(writer, error_frame(self._managed_failure_code(exc)))
+            return
+        await self._send(
+            writer, response if response is not None else error_frame(ERR_INTERNAL)
+        )
+
+    async def _serve_files_mkdir(
+        self, writer: Any, handler: Any, path: str
+    ) -> None:
+        try:
+            entry = await asyncio.to_thread(handler.create_directory, path)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await self._send(writer, error_frame(self._managed_failure_code(exc)))
+            return
+        entry_path = self._managed_value(entry, "path")
+        if not isinstance(entry_path, str) or not entry_path:
+            entry_path = path
+        response = files_mkdir_frame(entry_path, entry)
+        await self._send(
+            writer, response if response is not None else error_frame(ERR_INTERNAL)
+        )
+
+    async def _serve_files_delete(
+        self, writer: Any, handler: Any, path: str, recursive: bool
+    ) -> None:
+        try:
+            result = await asyncio.to_thread(
+                handler.delete_path, path, recursive=recursive
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await self._send(writer, error_frame(self._managed_failure_code(exc)))
+            return
+        result_path = self._managed_value(result, "path")
+        if not isinstance(result_path, str) or not result_path:
+            result_path = path
+        deleted = self._managed_value(result, "deleted")
+        response = (
+            files_delete_frame(result_path, deleted)
+            if deleted is True
+            else None
+        )
+        await self._send(
+            writer, response if response is not None else error_frame(ERR_INTERNAL)
+        )
+
+    async def _serve_files_read(
+        self, writer: Any, handler: Any, path: str
+    ) -> None:
+        try:
+            result = await asyncio.to_thread(handler.open_read, path)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await self._send(writer, error_frame(self._managed_failure_code(exc)))
+            return
+        handle = self._managed_value(result, "handle")
+        try:
+            meta_path = self._managed_value(result, "path")
+            name = self._managed_value(result, "name")
+            size = self._managed_value(result, "size")
+            mime_type = self._managed_value(result, "mime_type")
+            if type(size) is int and size > MAX_MANAGED_FILE_BYTES:
+                await self._send(writer, error_frame(ERR_FILE_TOO_LARGE))
+                return
+            header = files_read_start_frame(meta_path, name, size, mime_type)
+            if header is None or handle is None:
+                await self._send(writer, error_frame(ERR_INTERNAL))
+                return
+            if not await self._write_managed(writer, encode_frame(header)):
+                return
+            remaining = size
+            while remaining > 0:
+                try:
+                    chunk = await asyncio.to_thread(
+                        handle.read, min(FILES_STREAM_CHUNK_BYTES, remaining)
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    return
+                if not chunk or not isinstance(
+                    chunk, (bytes, bytearray, memoryview)
+                ):
+                    return
+                data = bytes(chunk)
+                if len(data) > remaining:
+                    data = data[:remaining]
+                if not await self._write_managed(writer, data):
+                    return
+                remaining -= len(data)
+        finally:
+            close = getattr(handle, "close", None)
+            if callable(close):
+                try:
+                    await asyncio.to_thread(close)
+                except Exception:
+                    pass
+
+    async def _serve_files_upload(
+        self,
+        writer: Any,
+        handler: Any,
+        lines: LineReader,
+        path: str,
+        size: int,
+    ) -> None:
+        try:
+            upload = await asyncio.to_thread(handler.begin_upload, path, size)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await self._send(writer, error_frame(self._managed_failure_code(exc)))
+            return
+        committed = False
+        try:
+            target = self._managed_value(upload, "path")
+            if not isinstance(target, str) or not target:
+                target = path
+            ready = files_upload_ready_frame(target)
+            if ready is None:
+                await self._send(writer, error_frame(ERR_INTERNAL))
+                return
+            if not await self._send(writer, ready):
+                return
+            remaining = size
+            timeout = live(
+                "FILES_TRANSFER_IDLE_TIMEOUT", FILES_TRANSFER_IDLE_TIMEOUT
+            )
+            while remaining > 0:
+                try:
+                    chunk = await lines.read_raw(
+                        min(FILES_STREAM_CHUNK_BYTES, remaining),
+                        timeout=timeout,
+                    )
+                except PromptError as exc:
+                    code = exc.args[0] if exc.args else ERR_INVALID_PROMPT
+                    if code not in (ERR_TIMEOUT, ERR_INVALID_PROMPT):
+                        code = ERR_INVALID_PROMPT
+                    await self._send(writer, error_frame(code))
+                    return
+                except OSError:
+                    await self._send(writer, error_frame(ERR_IO_ERROR))
+                    return
+                if not chunk:
+                    await self._send(writer, error_frame(ERR_INVALID_PROMPT))
+                    return
+                try:
+                    await asyncio.to_thread(upload.write, chunk)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    await self._send(
+                        writer, error_frame(self._managed_failure_code(exc))
+                    )
+                    return
+                remaining -= len(chunk)
+            try:
+                entry = await asyncio.to_thread(upload.commit)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                await self._send(writer, error_frame(self._managed_failure_code(exc)))
+                return
+            committed = True
+            entry_path = self._managed_value(entry, "path")
+            if not isinstance(entry_path, str) or not entry_path:
+                entry_path = target
+            response = files_upload_frame(entry_path, entry)
+            await self._send(
+                writer,
+                response if response is not None else error_frame(ERR_INTERNAL),
+            )
+        finally:
+            if not committed:
+                await self._abort_upload(upload)
+
     def _handler_accepts_attachments(
         self, handler: PromptHandler, prompt: Prompt
     ) -> bool:
@@ -599,7 +883,7 @@ class ChannelServer:
                 )
                 frame = decode_frame(raw)
                 dispatch = await self._dispatch_frame(
-                    frame, writer, client_key, negotiated
+                    frame, writer, client_key, negotiated, lines
                 )
                 if dispatch is _KEEP_READING:
                     continue
@@ -627,6 +911,7 @@ class ChannelServer:
         writer: Any,
         client_key: str,
         negotiated: frozenset[str],
+        lines: Any = None,
     ) -> Any:
         """Serve one already-decoded control frame, or return the prompt.
 
@@ -634,6 +919,27 @@ class ChannelServer:
         ``None`` when the frame ended the exchange.
         """
         request_timeout = live("REQUEST_TIMEOUT", REQUEST_TIMEOUT)
+        if not isinstance(frame, dict) or not isinstance(frame.get("type"), str):
+            await self._send(writer, error_frame(ERR_INVALID_PROMPT))
+            return None
+        frame_type = frame["type"]
+        if frame_type in MANAGED_FILES_REQUEST_TYPES:
+            if (
+                MANAGED_FILES_FEATURE not in negotiated
+                or self.managed_files_handler is None
+            ):
+                await self._send(
+                    writer, error_frame(ERR_MANAGED_FILES_UNAVAILABLE)
+                )
+                return None
+            if lines is None:
+                await self._send(writer, error_frame(ERR_INTERNAL))
+                return None
+            await self._serve_managed_files(frame, writer, lines)
+            return None
+        if frame_type.startswith("files_"):
+            await self._send(writer, error_frame(ERR_INVALID_PROMPT))
+            return None
         if self.model_catalog_provider is not None and frame.get("type") == "models":
             session_id = models_session_id(frame)
             try:

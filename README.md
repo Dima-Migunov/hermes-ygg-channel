@@ -53,7 +53,7 @@ Every setting is an optional environment variable declared in `plugin.yaml`.
 | `HERMES_YGG_ALLOWLIST` | empty | Bootstrap client public keys. |
 | `HERMES_YGG_BIN` | unset | Local `yggstack` executable; skips the download. |
 | `HERMES_YGG_STATE_DIR` | plugin directory | `ygg.key`, `ygg.conf`, `allowlist.json`, `yggstack/`. |
-| `HERMES_YGG_FILES_DIR` | unset | Directory the assistant may offer through `ygg_serve_files`; unset disables file delivery. |
+| `HERMES_YGG_FILES_DIR` | unset | Directory the assistant may offer through `ygg_serve_files` and expose as the `Served files` managed-files root when readable; unset disables file delivery and leaves only `Home`. |
 | `HERMES_YGG_MAX_CONNECTIONS` | `64` | Concurrent TCP connections, including unauthenticated ones. |
 | `HERMES_YGG_MAX_PROMPTS_PER_CLIENT` | `2` | Prompts in flight per client key. |
 | `HERMES_YGG_MAX_PROMPTS_PER_MINUTE` | `30` | Prompts per client key in a sliding 60-second window. |
@@ -154,7 +154,7 @@ The server speaks first with a fresh 32-byte nonce:
 The client answers with its first frame:
 
 ```json
-{"type":"hello","protocol":1,"pubkey":"<64 hex>","nonce":"<same nonce>","sig":"<128 hex>","features":["models","commands","attachments","generative-ui","ui-control","session-delete","file-transfer","file-transfer-binary"]}
+{"type":"hello","protocol":1,"pubkey":"<64 hex>","nonce":"<same nonce>","sig":"<128 hex>","features":["models","commands","attachments","generative-ui","ui-control","session-delete","file-transfer","file-transfer-binary","managed-files"]}
 ```
 
 `sig` is the client's Ed25519 signature over the ASCII bytes of
@@ -188,7 +188,7 @@ def sign_hello(private_key: Ed25519PrivateKey, nonce: str) -> dict:
 An accepted hello is answered on the same connection:
 
 ```json
-{"type":"hello","protocol":1,"features":["models","model_modes","commands","attachments","generative-ui","ui-control","session-delete","file-transfer","file-transfer-binary"]}
+{"type":"hello","protocol":1,"features":["models","model_modes","commands","attachments","generative-ui","ui-control","session-delete","file-transfer","file-transfer-binary","managed-files"]}
 ```
 
 `features` lists optional capabilities; a feature is active only when both
@@ -206,6 +206,7 @@ Recognized features:
 | `session-delete` | The `delete_session` request is available. |
 | `file-transfer` | The server may emit `file_ref` offers (inferred MIME types and optional bounded image previews) and serve `file_get` downloads. |
 | `file-transfer-binary` | Downloads use the binary mode below instead of base64 `file_data` frames. Advertised only while file serving is available. |
+| `managed-files` | The managed-files requests below are available. Advertised only while the shared managed-files handler is available. |
 
 ### Model catalog
 
@@ -291,7 +292,10 @@ Error values are stable: `invalid_prompt`, `protocol_unsupported`,
 `prompt_too_large`, `unauthorized`, `rate_limited`, `too_many_connections`,
 `session_busy`, `response_too_large`, `timeout`, `internal_error`,
 `command_catalog_unavailable`, `invalid_attachment`, `attachment_too_large`,
-`attachment_rejected`, `file_unavailable`, and `session_delete_unavailable`.
+`attachment_rejected`, `file_unavailable`, `session_delete_unavailable`,
+`managed_files_unavailable`, `invalid_path`, `path_forbidden`, `not_found`,
+`not_a_file`, `not_a_directory`, `conflict`, `directory_not_empty`,
+`file_too_large`, and `io_error`.
 Error frames carry no paths, stack traces, or secrets.
 
 ### Attachments
@@ -384,6 +388,116 @@ frames; a connection that ends early is resumed by re-sending the current
 local length as `offset`. Server download writes that make no progress for
 30 seconds are aborted and remain resumable. Without the binary feature,
 the text `file_data` mode above is unchanged.
+
+### Managed files
+
+When `managed-files` is negotiated, signed-in clients can browse and manage
+host files over dedicated connections. The server advertises `managed-files`
+in its hello only when the shared managed-files library loads and a usable
+policy handler can be built (an import or policy failure leaves the feature
+unadvertised). Each operation opens one connection, completes the signed
+hello, and sends one UTF-8 JSON request frame of at most 64 KiB:
+
+```json
+{"type":"files_list","path":"/home/operator"}
+{"type":"files_read","path":"/home/operator/report.txt"}
+{"type":"files_upload","path":"/home/operator/report.txt","size":11}
+{"type":"files_mkdir","path":"/home/operator/new/nested"}
+{"type":"files_delete","path":"/home/operator/old","recursive":true}
+```
+
+The connection is dedicated to that request; no prompt is created, no agent
+turn runs, and no prompt quota or session state is consumed. Malformed JSON,
+missing fields, unknown request types, or wrong field types answer
+`invalid_prompt`; a path string containing NUL, an invalid UTF-8 path value, or
+a path over 4096 UTF-8 bytes answers `invalid_path`; a request line over
+64 KiB answers `prompt_too_large`; all end the exchange before any filesystem
+operation. Managed-files requests are refused with
+`managed_files_unavailable` unless the client hello also listed `managed-files`
+and the server handler is available.
+
+Paths are confined to the policy roots: `Home` plus the plugin served-files
+folder (`HERMES_YGG_FILES_DIR` / config `files_dir`) when it is an existing
+readable directory, or one locked root via `HERMES_DASHBOARD_FILES_ROOT` or a
+hosted `/opt/data` (`HERMES_HOME=/opt/data`). When locked, `can_change_path`
+is false and only the `Files` root is returned. Credential paths such as
+`.env` and `~/.ssh` are hidden from listings and refused with `path_forbidden`.
+A blank or whitespace-only path resolves to the shared policy default root
+(`Home` unless locked), not `invalid_path`; the shared operations then apply
+their normal rules (for example reading the root directory answers
+`not_a_file`).
+
+`files_list` accepts an optional string `path` (default: home, and a blank
+path also selects the default root) and answers with one newline-terminated
+frame capped at 256 KiB and 1000 entries:
+
+```json
+{"type":"files_list","path":"/home/operator","parent":null,"can_change_path":true,"roots":[{"label":"Home","path":"/home/operator"},{"label":"Served files","path":"/srv/ygg-files"}],"entries":[{"name":"docs","path":"/home/operator/docs","is_directory":true,"size":null,"mtime":1765000000.0,"mime_type":null},{"name":"report.txt","path":"/home/operator/report.txt","is_directory":false,"size":11,"mtime":1765000000.0,"mime_type":"text/plain"}]}
+```
+
+Excess entries are omitted and the frame carries `"truncated":true` when the
+1000-entry or 256 KiB bound is reached. Entries are sorted directories first,
+then by name; each entry carries `name`, `path`, `is_directory`, optional
+`broken_link`, `size`, `mtime`, and `mime_type`.
+
+`files_read` answers with a pre-payload error frame or one `files_read_start`
+JSON line followed by exactly `size` raw bytes in at most 256 KiB chunks, then
+closes the connection:
+
+```json
+{"type":"files_read_start","path":"/home/operator/report.txt","name":"report.txt","size":11,"mime_type":"text/plain"}
+```
+
+Refusals (`invalid_path`, `not_found`, `path_forbidden`, `not_a_file`,
+`file_too_large`, `io_error`) precede every content byte. Files over 100 MiB
+fail `file_too_large` (exactly 100 MiB is allowed). A write that makes no
+progress for 30 seconds is aborted and the connection closes.
+
+`files_upload` validates path and `size` through the shared library before any
+body byte is accepted and before sending `files_upload_ready`:
+
+```json
+{"type":"files_upload_ready","path":"/home/operator/report.txt"}
+```
+
+The client then sends exactly `size` raw bytes; the server atomically replaces
+the destination and replies:
+
+```json
+{"type":"files_upload","path":"/home/operator/report.txt","entry":{"name":"report.txt","path":"/home/operator/report.txt","is_directory":false,"size":11,"mtime":1765000000.0,"mime_type":"text/plain"}}
+```
+
+Refusals (`invalid_path`, `path_forbidden`, `conflict`, `file_too_large`,
+`io_error`) send only an error frame before `files_upload_ready`. A zero or
+non-positive size answers `invalid_prompt`; a size over 100 MiB answers
+`file_too_large` (exactly 100 MiB is allowed). Extra bytes sent after the
+declared size are not written and the exchange ends. A short, aborted, or
+stalled upload (30-second idle timeout) removes the temporary file, leaves any
+existing destination unchanged, and sends an error when the connection still
+allows writing.
+
+`files_mkdir` creates the directory and its missing parents and replies with
+its canonical path and entry metadata:
+
+```json
+{"type":"files_mkdir","path":"/home/operator/new/nested","entry":{"name":"nested","path":"/home/operator/new/nested","is_directory":true,"size":null,"mtime":1765000000.0,"mime_type":null}}
+```
+
+`files_delete` requires boolean `recursive` and replies after removing the
+target:
+
+```json
+{"type":"files_delete","path":"/home/operator/old","deleted":true}
+```
+
+Deleting a directory without `recursive:true` answers `directory_not_empty`;
+sensitive paths, filesystem roots, and allowed policy roots answer
+`path_forbidden`. Limits: 100 MiB per file, 256 KiB/1000-entry listings, 64 KiB
+request frames, 256 KiB raw stream chunks, and 30-second transfer idle
+timeouts. Managed filesystem work and listing frame construction run off the
+event loop; paths and file contents are never logged. Malformed handler
+metadata yields `internal_error`; unexpected filesystem `OSError`s map to
+`io_error` and other unexpected failures to `internal_error`.
 
 ### Session deletion
 

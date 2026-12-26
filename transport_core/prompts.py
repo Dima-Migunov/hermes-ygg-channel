@@ -253,6 +253,20 @@ class LineReader:
         except asyncio.TimeoutError as exc:
             raise PromptError(ERR_TIMEOUT, "line was not received in time") from exc
 
+    async def read_raw(self, count: int, *, timeout: float = REQUEST_TIMEOUT) -> bytes:
+        """Return up to ``count`` raw bytes, draining buffered line bytes first."""
+        if count <= 0:
+            return b""
+        if self._buffer:
+            take = min(count, len(self._buffer))
+            chunk = bytes(self._buffer[:take])
+            del self._buffer[:take]
+            return chunk
+        try:
+            return await asyncio.wait_for(self._recv.read(count), timeout=timeout)
+        except asyncio.TimeoutError as exc:
+            raise PromptError(ERR_TIMEOUT, "raw data was not received in time") from exc
+
 
 def parse_attachment_chunk(raw: bytes) -> tuple[str, bytes]:
     if raw.endswith(b"\n"):

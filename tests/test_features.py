@@ -26,6 +26,7 @@ FULL = {
     "ui-control",
     "session-delete",
     "file-transfer",
+    "managed-files",
 }
 
 
@@ -83,6 +84,7 @@ async def test_capable_server_advertises_every_supported_feature(tmp_path, clien
         return None
 
     server.model_catalog_provider = provider
+    server.managed_files_handler = object()
     await server.start()
     try:
         reader, writer, nonce = await open_client(server.port)
@@ -207,6 +209,7 @@ async def test_hello_lists_every_feature_while_file_serving_is_available(
     server.model_catalog_provider = provider
     server.session_delete_handler = delete
     server.file_offer_provider = lambda key, file_id: None
+    server.managed_files_handler = object()
     await server.start()
     try:
         reader, writer, nonce = await open_client(server.port)
@@ -241,7 +244,7 @@ async def test_recognized_feature_missing_from_the_server_stays_inactive(
             writer,
             {
                 **hello_frame(client_key, challenge["nonce"]),
-                "features": ["models", "commands", "session-delete", "attachments"],
+                "features": ["models", "commands", "session-delete", "attachments", "managed-files"],
             },
         )
         reply = await read_json(reader)
@@ -253,6 +256,7 @@ async def test_recognized_feature_missing_from_the_server_stays_inactive(
         await server.stop()
 
     assert "session-delete" not in reply["features"]
+    assert "managed-files" not in reply["features"]
     assert seen == [frozenset({"attachments"})]
 
 
