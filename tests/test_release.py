@@ -41,7 +41,7 @@ def test_helper_prints_the_pinned_version():
         check=True,
     )
 
-    assert result.stdout.strip() == "1.0.7"
+    assert result.stdout.strip() == "1.0.8"
 
 
 def test_workflows_parse_and_wire_the_helper():

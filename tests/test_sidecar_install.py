@@ -150,7 +150,7 @@ def test_unsupported_platform_is_unavailable(tmp_path, monkeypatch):
 
 
 def test_pin_table_version_and_digests_are_recorded():
-    assert install.YGGSTACK_VERSION == "1.0.7"
+    assert install.YGGSTACK_VERSION == "1.0.8"
     assert install.ASSETS
     for asset in install.ASSETS.values():
         assert len(asset.sha256) == 64

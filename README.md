@@ -65,7 +65,7 @@ never echoes the value.
 
 ## Sidecar and state
 
-The plugin runs the pinned `yggstack` release `1.0.7` from its own GitHub
+The plugin runs the pinned `yggstack` release `1.0.8` from its own GitHub
 release assets, attached to the plugin release matching its version in
 `plugin.yaml`. The download is verified against the pinned SHA-256 digest
 before it is stored or executed; a mismatch leaves the platform `unavailable`

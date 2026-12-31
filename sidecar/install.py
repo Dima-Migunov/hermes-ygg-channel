@@ -29,8 +29,8 @@ from .errors import SidecarUnavailable
 # Newest published upstream yggstack release. The plugin re-publishes these
 # assets on its own ``v<plugin version>`` release (the version in plugin.yaml,
 # the same convention as the sibling iroh-channel plugin); digests are the
-# upstream GitHub release digests recorded on 2026-12-07.
-YGGSTACK_VERSION = "1.0.7"
+# upstream GitHub release digests recorded on 2026-12-31.
+YGGSTACK_VERSION = "1.0.8"
 RELEASE_REPO = "Dima-Migunov/hermes-ygg-channel"
 RELEASE_BASE = f"https://github.com/{RELEASE_REPO}/releases/download"
 PLUGIN_VERSION_PATTERN = re.compile(r"(?m)^version\s*:\s*([^\s#]+)\s*$")
@@ -63,23 +63,23 @@ class Asset:
 ASSETS: dict[tuple[str, str], Asset] = {
     ("linux", "x86_64"): Asset(
         "yggstack-linux-amd64-static",
-        "148bcd928b70ad383e08081f341d7cb1e54d4c5dc444804b79d794a30d7c6555",
+        "fe81339e2800d347ac1cd033dfcba9e47ab2a46d05462442bcbc0ee0bc9c6cc4",
     ),
     ("linux", "aarch64"): Asset(
         "yggstack-linux-arm64-static",
-        "75513a28938a10cf77afa95f1f86d9f460cc9d3238ca0e37bbae142322f4b448",
+        "3bdb10f4a6f287b4344521c852c04e8821b4c41c98dfb3a7749631efc43cb6bc",
     ),
     ("darwin", "x86_64"): Asset(
         "yggstack-darwin-amd64",
-        "1a26e9494a998e2ab0cd018dd4a7d5a74c9a000dfd0791fab7984c6f61674bfb",
+        "9977ad44e6e1a978b328e7e13bbcfa78df27a563d0b1377d8b12d7b1804f5cd1",
     ),
     ("darwin", "arm64"): Asset(
         "yggstack-darwin-arm64",
-        "7d6a41ff251fc5544d32fa9e755ae86539f92cb9649b19aa5d30dbe682a9819d",
+        "53902940098effb99f008dd2f655146e51ca8f4e150891eeb640866af6ada965",
     ),
     ("win32", "x86_64"): Asset(
         "yggstack-windows-amd64.exe",
-        "d8ce4603be03c91016880ea45eb2ece95087b6ff86695521a946c782679cd1c7",
+        "f330eef00d407bc2a16566bdf65bbf4d5b4b184475a504e17bfe0b921bd6b91b",
     ),
 }
 
