@@ -89,8 +89,8 @@ owner-only and is reused on reinstall. To reset identity/data explicitly per
 profile (other profiles are untouched):
 
 ```bash
-rm -rf ~/.hermes/plugin-state/ygg-channel
-rm -rf ~/.hermes/profiles/<profile>/plugin-state/ygg-channel
+rm -rf "${HOME}/.hermes/plugin-state/ygg-channel"
+rm -rf "${HOME}/.hermes/profiles/<profile>/plugin-state/ygg-channel"
 ```
 
 Multiple profiles may share one `HERMES_YGG_FILES_DIR`. Only served files are

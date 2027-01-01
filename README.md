@@ -137,8 +137,8 @@ rejected with a diagnostic naming the setting and path.
 - `hermes plugins remove` deletes only the plugin checkout; external state
   stays owner-only and is reused on reinstall. Delete it explicitly per profile
   to reset identity and sidecar state, for example
-  `rm -rf ~/.hermes/plugin-state/ygg-channel` (or
-  `~/.hermes/profiles/<profile>/plugin-state/ygg-channel`); other profiles'
+  `rm -rf "${HOME}/.hermes/plugin-state/ygg-channel"` (or
+  `${HOME}/.hermes/profiles/<profile>/plugin-state/ygg-channel`); other profiles'
   state is untouched.
 
 The plugin runs the pinned `yggstack` release `1.0.8` from its own GitHub
