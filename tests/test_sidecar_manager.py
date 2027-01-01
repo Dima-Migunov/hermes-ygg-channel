@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import stat
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -253,6 +258,206 @@ if "-publickey" in argv:
     sys.exit(0)
 time.sleep(30)
 '''
+
+
+async def test_marker_records_scope_and_is_removed_on_stop(tmp_path, stub):
+    config = make_config(tmp_path, stub)
+    manager = sidecar_manager.SidecarManager(
+        config, backoff_initial=0.01, ready_delay=0.02
+    )
+
+    await manager.start()
+    try:
+        marker = tmp_path / "yggstack.managed.json"
+        assert marker.is_file()
+        assert stat.S_IMODE(marker.stat().st_mode) == 0o600
+        payload = json.loads(marker.read_text(encoding="utf-8"))
+        assert payload["scope"] == manager.scope_token
+        assert payload["pid"] == manager._proc.pid
+        assert payload["binary"] == str(stub.resolve())
+        assert payload["config"] == str(config.conf_path.resolve())
+    finally:
+        await manager.stop()
+
+    assert not (tmp_path / "yggstack.managed.json").exists()
+
+
+async def test_previous_child_is_replaced_and_state_is_preserved(tmp_path, stub):
+    config = make_config(tmp_path, stub)
+    key = tmp_path / "ygg.key"
+    key.write_text("ab" * 64 + "\n", encoding="utf-8")
+    key.chmod(0o600)
+    previous = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"]
+    )
+    try:
+        start_time = sidecar_manager._process_start_time(previous.pid)
+        if start_time is None:
+            pytest.skip("process start time is unavailable on this host")
+        manager = sidecar_manager.SidecarManager(
+            config, backoff_initial=0.01, ready_delay=0.02
+        )
+        marker = tmp_path / "yggstack.managed.json"
+        marker.write_text(
+            json.dumps(
+                {
+                    "pid": previous.pid,
+                    "start_time": start_time,
+                    "binary": str(stub.resolve()),
+                    "config": str(config.conf_path.resolve()),
+                    "scope": manager.scope_token,
+                }
+            ),
+            encoding="utf-8",
+        )
+        marker.chmod(0o600)
+
+        await manager.start()
+        try:
+            assert previous.wait(timeout=5) is not None
+            assert manager.status == "ready"
+            assert manager._proc is not None
+            new_payload = json.loads(marker.read_text(encoding="utf-8"))
+            assert new_payload["pid"] == manager._proc.pid
+            assert new_payload["pid"] != previous.pid
+            assert new_payload["scope"] == manager.scope_token
+            assert key.read_text(encoding="utf-8") == "ab" * 64 + "\n"
+        finally:
+            await manager.stop()
+        assert not marker.exists()
+    finally:
+        if previous.poll() is None:
+            previous.kill()
+            previous.wait(timeout=5)
+
+
+async def test_invalid_stale_marker_does_not_signal_unrelated_process(
+    tmp_path, stub
+):
+    config = make_config(tmp_path, stub)
+    unrelated = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"]
+    )
+    try:
+        start_time = sidecar_manager._process_start_time(unrelated.pid)
+        if start_time is None:
+            pytest.skip("process start time is unavailable on this host")
+        manager = sidecar_manager.SidecarManager(
+            config, backoff_initial=0.01, ready_delay=0.02
+        )
+        marker = tmp_path / "yggstack.managed.json"
+        marker.write_text(
+            json.dumps(
+                {
+                    "pid": unrelated.pid,
+                    "start_time": start_time + 1000,
+                    "scope": manager.scope_token,
+                }
+            ),
+            encoding="utf-8",
+        )
+        marker.chmod(0o600)
+
+        await manager.start()
+        try:
+            assert unrelated.poll() is None
+            assert manager.status == "ready"
+            payload = json.loads(marker.read_text(encoding="utf-8"))
+            assert payload["pid"] == manager._proc.pid
+        finally:
+            await manager.stop()
+
+        marker.write_text("{not json", encoding="utf-8")
+        marker.chmod(0o600)
+        await manager.start()
+        try:
+            assert unrelated.poll() is None
+            assert manager.status == "ready"
+            assert json.loads(marker.read_text(encoding="utf-8"))["scope"] == (
+                manager.scope_token
+            )
+        finally:
+            await manager.stop()
+    finally:
+        if unrelated.poll() is None:
+            unrelated.kill()
+            unrelated.wait(timeout=5)
+
+
+async def test_foreign_scope_marker_fails_closed(tmp_path, stub):
+    config = make_config(tmp_path, stub)
+    owner = sidecar_manager.SidecarManager(
+        config,
+        backoff_initial=0.01,
+        ready_delay=0.02,
+        scope_token="profile-a",
+    )
+    intruder = sidecar_manager.SidecarManager(
+        config,
+        backoff_initial=0.01,
+        ready_delay=0.02,
+        scope_token="profile-b",
+    )
+    marker = tmp_path / "yggstack.managed.json"
+    try:
+        await owner.start()
+        owner_pid = owner._proc.pid
+        original_marker = marker.read_text(encoding="utf-8")
+
+        with pytest.raises(SidecarUnavailable, match="ownership conflict"):
+            await intruder.start()
+
+        assert intruder.status == "unavailable"
+        assert "ownership conflict" in (intruder.last_error or "")
+        assert owner.status == "ready"
+        assert owner._proc is not None
+        assert owner._proc.pid == owner_pid
+        assert owner._proc.returncode is None
+        assert marker.read_text(encoding="utf-8") == original_marker
+
+        await intruder.stop()
+        assert owner.status == "ready"
+        assert owner._proc is not None
+        assert owner._proc.pid == owner_pid
+        assert marker.read_text(encoding="utf-8") == original_marker
+    finally:
+        await intruder.stop()
+        await owner.stop()
+
+
+async def test_cross_profile_sidecars_are_isolated(tmp_path, stub):
+    state_a = tmp_path / "state-a"
+    state_b = tmp_path / "state-b"
+    manager_a = sidecar_manager.SidecarManager(
+        make_config(tmp_path, stub, state_dir=state_a),
+        backoff_initial=0.01,
+        ready_delay=0.02,
+        scope_token="profile-a",
+    )
+    manager_b = sidecar_manager.SidecarManager(
+        make_config(tmp_path, stub, state_dir=state_b),
+        backoff_initial=0.01,
+        ready_delay=0.02,
+        scope_token="profile-b",
+    )
+    try:
+        await manager_a.start()
+        await manager_b.start()
+        marker_a = state_a / "yggstack.managed.json"
+        marker_b = state_b / "yggstack.managed.json"
+        assert json.loads(marker_a.read_text())["scope"] == "profile-a"
+        assert json.loads(marker_b.read_text())["scope"] == "profile-b"
+        assert manager_a._proc.pid != manager_b._proc.pid
+
+        await manager_a.stop()
+        assert manager_b.status == "ready"
+        assert manager_b._proc is not None
+        assert manager_b._proc.returncode is None
+        assert not marker_a.exists()
+        assert marker_b.exists()
+    finally:
+        await manager_a.stop()
+        await manager_b.stop()
 
 
 async def test_stop_forgets_the_cached_identity_after_key_regeneration(

@@ -26,32 +26,26 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 try:
-    from . import transport
+    from . import _sibling
 except ImportError:
-    import transport
+    import _sibling
 
-    _transport_path = getattr(transport, "__file__", None)
-    if _transport_path is None or (
-        Path(_transport_path).resolve().parent != Path(__file__).resolve().parent
+    _sibling_path = getattr(_sibling, "__file__", None)
+    if _sibling_path is None or (
+        Path(_sibling_path).resolve().parent
+        != Path(__file__).resolve().parent
     ):
         raise ImportError(
-            "refusing to load transport from outside the plugin directory"
+            "refusing to load _sibling from outside the plugin directory"
         ) from None
 
-try:
-    from . import files
-except ImportError:
-    import files
-
-try:
-    from . import results
-except ImportError:
-    import results
-
-try:
-    from .tools_names import PLATFORM_NAME, UI_TOOL_NAMES, base_tool_name
-except ImportError:
-    from tools_names import PLATFORM_NAME, UI_TOOL_NAMES, base_tool_name
+transport = _sibling.import_sibling("transport", __package__, __file__)
+files = _sibling.import_sibling("files", __package__, __file__)
+results = _sibling.import_sibling("results", __package__, __file__)
+_tools_names = _sibling.import_sibling("tools_names", __package__, __file__)
+PLATFORM_NAME = _tools_names.PLATFORM_NAME
+UI_TOOL_NAMES = _tools_names.UI_TOOL_NAMES
+base_tool_name = _tools_names.base_tool_name
 
 from hermes_channel_common.adapter import (
     ChannelCore,
@@ -401,7 +395,7 @@ class ChannelService:
     def config(self) -> transport.ChannelConfig:
         if self._config is None:
             self._config = transport.load_config()
-        return self._config
+        return transport.ensure_state_layout(self._config)
 
     @property
     def allowlist(self) -> transport.Allowlist:
@@ -421,29 +415,44 @@ class ChannelService:
             except PermissionError as exc:
                 raise transport.ConfigError(str(exc)) from None
             allowlist = self.allowlist
-            factory = self._manager_factory
-            try:
-                from .sidecar import SidecarManager
-            except ImportError:
-                from sidecar import SidecarManager
-
-            manager = (
-                factory(config) if factory is not None else SidecarManager(config)
-            )
-            self.manager = manager
-            await manager.start()
             server = transport.ChannelServer(config, allowlist, prompt_handler)
             server.on_ui_response = self.resolve_ui_response
             server.on_session_end = self._release_session_state
             server.on_client_stop = self._on_client_stop
             server.command_catalog_provider = build_command_catalog
             server.file_offer_provider = self.lookup_file_offer
+            server.managed_files_handler = build_managed_files_handler(config)
             try:
-                server.managed_files_handler = build_managed_files_handler(config)
-                await server.start()
+                try:
+                    await server.start()
+                except OSError as exc:
+                    raise _local_port_bind_error(config.local_port, exc) from None
+                effective_config = dataclasses.replace(
+                    config, local_port=server.port
+                )
+                factory = self._manager_factory
+                sidecar = _sibling.import_sibling(
+                    "sidecar", __package__, __file__
+                )
+                SidecarManager = sidecar.SidecarManager
+                manager = (
+                    factory(effective_config)
+                    if factory is not None
+                    else SidecarManager(effective_config)
+                )
+                self.manager = manager
+                await manager.start()
             except BaseException:
-                await manager.stop()
-                self.manager = None
+                manager, self.manager = self.manager, None
+                if manager is not None:
+                    try:
+                        await manager.stop()
+                    except Exception:
+                        pass
+                try:
+                    await server.stop()
+                except Exception:
+                    pass
                 raise
             self.server = server
             self.core.ui.server = server
@@ -665,6 +674,20 @@ class ChannelService:
             self.release_tool_tracking(session.chat_id)
 
 
+def _local_port_bind_error(
+    port: int, exc: OSError
+) -> transport.ConfigError:
+    if port == 0:
+        return transport.ConfigError(
+            "could not bind the loopback listener on an OS-assigned port "
+            f"({type(exc).__name__})"
+        )
+    return transport.ConfigError(
+        f"HERMES_YGG_LOCAL_PORT={port} is already in use or cannot be bound "
+        f"({type(exc).__name__})"
+    )
+
+
 def _served_files_root(
     config: Optional[transport.ChannelConfig],
 ) -> Optional[Path]:
@@ -705,6 +728,7 @@ def build_managed_files_handler(
 
 
 def format_info(service: ChannelService) -> str:
+    config = service.config
     manager = service.manager
     info = manager.info() if manager is not None else {
         "status": "stopped",
@@ -727,7 +751,7 @@ def format_info(service: ChannelService) -> str:
         f"ticket: {ticket or 'unavailable'}",
         f"peers: {info['peers']}",
         f"allowlist entries: {allowlist_count}",
-        f"state dir: {service.config.state_dir}",
+        f"state dir: {config.state_dir}",
     ]
     if status != "ready":
         if info["last_error"]:
@@ -1220,24 +1244,14 @@ def build_adapter_class(
 
 def register(ctx: Any) -> None:
     """Hermes plugin entry point."""
+    transport.ensure_state_layout()
     from gateway.config import Platform
     from gateway.platforms.base import BasePlatformAdapter, SendResult
     from gateway.platforms.event import MessageEvent
 
     service = ChannelService.get()
 
-    try:
-        from . import tools as ygg_tools
-    except ImportError:
-        import tools as ygg_tools
-
-        _tools_path = getattr(ygg_tools, "__file__", None)
-        if _tools_path is None or (
-            Path(_tools_path).resolve().parent != Path(__file__).resolve().parent
-        ):
-            raise ImportError(
-                "refusing to load tools from outside the plugin directory"
-            ) from None
+    ygg_tools = _sibling.import_sibling("tools", __package__, __file__)
     ygg_tools.configure(service)
     ui_available = ygg_tools.register_tools(ctx)
     platform_hint = PLATFORM_HINT

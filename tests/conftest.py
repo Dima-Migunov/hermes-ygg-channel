@@ -37,6 +37,14 @@ def _secure_umask():
         os.umask(previous)
 
 
+@pytest.fixture(autouse=True)
+def _isolated_state_layout(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_YGG_STATE_DIR", str(tmp_path / "state"))
+    monkeypatch.delenv("HERMES_YGG_BIN", raising=False)
+    monkeypatch.delenv("HERMES_YGG_FILES_DIR", raising=False)
+    yield
+
+
 @pytest.fixture
 def clean_env(monkeypatch):
     for name in ENV_NAMES:

@@ -8,7 +8,7 @@ provides_tools:
   - ygg_serve_files
 provides_hooks:
   - pre_tool_call
-version: 0.16.2
+version: 0.17.0
 description: >
   Direct Yggdrasil channel for Hermes Agent. The plugin provisions and
   supervises a userspace yggstack node, exposes a loopback listener on the
@@ -28,8 +28,10 @@ optional_env:
     prompt: Public Yggdrasil port (default 4242)
     password: false
   - name: HERMES_YGG_LOCAL_PORT
-    description: Loopback port of the plugin's channel listener.
-    prompt: Loopback listener port (default 4242)
+    description: >
+      Loopback port of the plugin's channel listener. Defaults to 0
+      (OS-assigned ephemeral) so concurrent profiles never collide.
+    prompt: Loopback listener port (default 0 for OS-assigned)
     password: false
   - name: HERMES_YGG_PEERS
     description: >
@@ -50,9 +52,9 @@ optional_env:
     password: false
   - name: HERMES_YGG_STATE_DIR
     description: >
-      Directory for ygg.key, ygg.conf, allowlist.json, and the managed
-      yggstack binary.
-    prompt: State directory (or empty for the plugin directory)
+      Override for the profile-scoped external state directory holding
+      ygg.key, ygg.conf, allowlist.json, and the managed yggstack tree.
+    prompt: State directory (or empty for the profile-scoped external default)
     password: false
   - name: HERMES_YGG_FILES_DIR
     description: >

@@ -97,6 +97,8 @@ class FakeServer:
         self.running = False
         self.sessions: dict[str, Any] = {}
         self.prompt_handler = None
+        config = args[0] if args else kwargs.get("config")
+        self.port = getattr(config, "local_port", 0) or 4242
 
     async def start(self, host: str = "127.0.0.1") -> None:
         if host != "127.0.0.1":

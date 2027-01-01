@@ -92,6 +92,42 @@ def test_register_omits_trusted_inbound_when_unsupported(monkeypatch):
     assert "trusted_inbound" not in ctx.platforms[0]
 
 
+def test_register_migrates_legacy_state_when_platform_is_disabled(
+    monkeypatch, tmp_path
+):
+    install_fake_gateway(monkeypatch)
+    from transport_core import config as config_module
+
+    for name in (
+        "HERMES_YGG_STATE_DIR",
+        "HERMES_YGG_BIN",
+        "HERMES_YGG_FILES_DIR",
+        "HERMES_YGG_ALLOWLIST",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    home = tmp_path / "hermes-home"
+    plugin = home / "profiles" / "work" / "plugins" / "ygg-channel"
+    plugin.mkdir(parents=True)
+    (plugin / "ygg.key").write_text("ab" * 64 + "\n", encoding="utf-8")
+    (plugin / "ygg.key").chmod(0o600)
+    (plugin / "allowlist.json").write_text(
+        '{"allowed_public_keys": []}', encoding="utf-8"
+    )
+    monkeypatch.setattr(config_module, "_PLUGIN_DIR", plugin)
+    ctx = FakeContext()
+
+    gateway_adapter.register(ctx)
+
+    state_dir = home / "profiles" / "work" / "plugin-state" / "ygg-channel"
+    assert (state_dir / "ygg.key").read_text(encoding="utf-8") == "ab" * 64 + "\n"
+    assert (state_dir / "allowlist.json").is_file()
+    assert not (plugin / "ygg.key").exists()
+    service = gateway_adapter.ChannelService.get()
+    assert service.manager is None
+    assert service.server is None
+    gateway_adapter.ChannelService.reset_for_tests()
+
+
 async def test_connect_starts_the_manager_and_disconnect_is_idempotent(
     tmp_path, monkeypatch
 ):

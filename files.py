@@ -16,24 +16,26 @@ from typing import Any, Optional
 from hermes_channel_common import preview as _preview
 
 try:
-    from . import transport
+    from . import _sibling
 except ImportError:
-    import transport
+    import _sibling
 
-try:
-    from .tools_names import PLATFORM_NAME, registered_tool_name
-except ImportError:
-    from tools_names import PLATFORM_NAME, registered_tool_name
+    _sibling_path = getattr(_sibling, "__file__", None)
+    if _sibling_path is None or (
+        Path(_sibling_path).resolve().parent
+        != Path(__file__).resolve().parent
+    ):
+        raise ImportError(
+            "refusing to load _sibling from outside the plugin directory"
+        ) from None
 
-try:
-    from . import results
-except ImportError:
-    import results
-
-try:
-    from .hashing import sha256_file as _sha256_file
-except ImportError:
-    from hashing import sha256_file as _sha256_file
+transport = _sibling.import_sibling("transport", __package__, __file__)
+_tools_names = _sibling.import_sibling("tools_names", __package__, __file__)
+PLATFORM_NAME = _tools_names.PLATFORM_NAME
+registered_tool_name = _tools_names.registered_tool_name
+results = _sibling.import_sibling("results", __package__, __file__)
+_hashing = _sibling.import_sibling("hashing", __package__, __file__)
+_sha256_file = _hashing.sha256_file
 
 logger = logging.getLogger(__name__)
 

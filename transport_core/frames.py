@@ -18,9 +18,12 @@ from datetime import datetime
 from typing import Any, Iterable, Optional
 
 try:
-    from ..tools_names import UI_TOOL_NAMES
+    from .. import _sibling
 except ImportError:
-    from tools_names import UI_TOOL_NAMES
+    import _sibling
+
+_tools_names = _sibling.import_sibling("tools_names", __package__, __file__)
+UI_TOOL_NAMES = _tools_names.UI_TOOL_NAMES
 
 logger = logging.getLogger("transport." + __name__.rpartition(".")[2])
 
@@ -52,7 +55,7 @@ DEFAULT_CLIENT_STOP_TIMEOUT = 5.0
 MIN_TURN_TIMEOUT = 1.0
 MAX_TURN_TIMEOUT = 86400.0
 DEFAULT_PUBLIC_PORT = 4242
-DEFAULT_LOCAL_PORT = 4242
+DEFAULT_LOCAL_PORT = 0
 REJECTION_LOG_INTERVAL = 5.0
 
 ERR_INVALID_PROMPT = "invalid_prompt"

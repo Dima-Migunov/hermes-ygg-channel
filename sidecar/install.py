@@ -14,16 +14,14 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 try:
-    from ..transport import ChannelConfig
+    from .. import _sibling
 except ImportError:
-    import transport
+    import _sibling
 
-    ChannelConfig = transport.ChannelConfig
-
-try:
-    from ..hashing import sha256_file
-except ImportError:
-    from hashing import sha256_file
+_transport = _sibling.import_sibling("transport", __package__, __file__)
+ChannelConfig = _transport.ChannelConfig
+_hashing = _sibling.import_sibling("hashing", __package__, __file__)
+sha256_file = _hashing.sha256_file
 from hermes_channel_common.state import PrivateStateError, ensure_private_path
 from .errors import SidecarUnavailable
 # Newest published upstream yggstack release. The plugin re-publishes these

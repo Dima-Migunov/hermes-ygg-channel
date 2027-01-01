@@ -12,11 +12,12 @@ from sidecar.errors import SidecarError, SidecarUnavailable
 from sidecar.install import ensure_binary
 
 
-def test_defaults_are_the_documented_values(clean_env):
+def test_defaults_are_the_documented_values(clean_env, tmp_path):
+    clean_env.setenv("HERMES_HOME", str(tmp_path / "hermes-home"))
     config = transport.load_config()
 
     assert config.public_port == 4242
-    assert config.local_port == 4242
+    assert config.local_port == 0
     assert config.peers == ()
     assert config.bin_path is None
     assert config.max_connections == 64
@@ -24,7 +25,11 @@ def test_defaults_are_the_documented_values(clean_env):
     assert config.max_prompts_per_minute == 30
     assert config.max_response_bytes == 4194304
     assert config.turn_timeout == 600.0
-    assert config.state_dir == Path(transport.__file__).resolve().parent
+    plugin_dir = Path(transport.__file__).resolve().parent
+    assert config.state_dir == (
+        tmp_path / "hermes-home" / "plugin-state" / plugin_dir.name
+    )
+    assert not config.state_dir.is_relative_to(plugin_dir)
 
 
 @pytest.mark.parametrize(

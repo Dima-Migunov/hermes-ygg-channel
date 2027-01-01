@@ -3,18 +3,26 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
 import re
+import signal
+import stat
 import subprocess
+import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 try:
-    from ..transport import ChannelConfig
+    from .. import _sibling
 except ImportError:
-    import transport
+    import _sibling
 
-    ChannelConfig = transport.ChannelConfig
+_transport = _sibling.import_sibling("transport", __package__, __file__)
+ChannelConfig = _transport.ChannelConfig
+read_safe_bytes = _transport.read_safe_bytes
+write_file_atomic = _transport.write_file_atomic
 from .config import prepare, run_binary
 from .errors import SidecarError, SidecarUnavailable
 from .install import ensure_binary
@@ -26,11 +34,48 @@ READY_DELAY = 0.05
 BACKOFF_INITIAL = 0.5
 BACKOFF_MAX = 30.0
 STOP_TIMEOUT = 5.0
+MARKER_NAME = "yggstack.managed.json"
+MARKER_MAX_BYTES = 64 * 1024
 
 STOPPED = "stopped"
 STARTING = "starting"
 READY = "ready"
 UNAVAILABLE = "unavailable"
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _process_start_time(pid: int) -> Optional[int]:
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        fields = raw.rsplit(")", 1)[1].split()
+        return int(fields[19])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _terminate_pid(pid: int, timeout: float = 5.0) -> None:
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return
+        time.sleep(0.05)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
 
 
 class SidecarManager:
@@ -46,8 +91,14 @@ class SidecarManager:
         binary_resolver: Optional[Callable[..., Any]] = None,
         preparer: Optional[Callable[..., Any]] = None,
         runner: Optional[Callable[..., Any]] = None,
+        scope_token: Optional[str] = None,
     ) -> None:
         self.config = config
+        self.scope_token = (
+            str(scope_token)
+            if scope_token is not None
+            else str(Path(__file__).resolve().parent.parent.resolve())
+        )
         self.status = STOPPED
         self.address: Optional[str] = None
         self.public_key: Optional[str] = None
@@ -94,6 +145,11 @@ class SidecarManager:
                 return
             self._stopping = False
             self._mark(UNAVAILABLE, self.last_error or "sidecar not started")
+            try:
+                await asyncio.to_thread(self._reconcile_marker)
+            except SidecarUnavailable as exc:
+                self._mark(UNAVAILABLE, str(exc))
+                raise
             try:
                 binary, source = await asyncio.to_thread(
                     self._binary_resolver, self.config
@@ -166,9 +222,22 @@ class SidecarManager:
                 raise SidecarUnavailable("yggstack could not be started") from None
             self.argv = argv
             self._proc = proc
+            try:
+                await asyncio.to_thread(
+                    self._write_marker, proc.pid, self.binary, conf
+                )
+            except SidecarUnavailable:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                self._proc = None
+                self._mark(UNAVAILABLE, "sidecar marker could not be written")
+                raise
             await asyncio.sleep(self._ready_delay)
             if proc.returncode is not None:
                 self._proc = None
+                self._remove_marker(pid=proc.pid)
                 self._mark(
                     UNAVAILABLE,
                     f"yggstack exited with code {proc.returncode}",
@@ -214,6 +283,7 @@ class SidecarManager:
                         pass
                 except (ProcessLookupError, OSError):
                     pass
+            self._remove_marker(pid=proc.pid if proc is not None else None)
             self.address = None
             self.public_key = None
             self.peers = []
@@ -229,6 +299,7 @@ class SidecarManager:
             if self._stopping or self._proc is not proc:
                 return
             self._proc = None
+            self._remove_marker(pid=proc.pid)
             self.address = None
             self.public_key = None
             self._mark(STARTING, f"yggstack exited with code {code}")
@@ -261,3 +332,101 @@ class SidecarManager:
     def _mark(self, status: str, error: Optional[str]) -> None:
         self.status = status
         self.last_error = error
+
+    @property
+    def _marker_path(self) -> Path:
+        return self.config.state_dir / MARKER_NAME
+
+    def _read_marker(self) -> Optional[dict]:
+        path = self._marker_path
+        try:
+            raw = read_safe_bytes(
+                path, max_bytes=MARKER_MAX_BYTES, require_owner_only=True
+            )
+        except FileNotFoundError:
+            return None
+        except OSError:
+            return {}
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _clear_invalid_marker(self, path: Path) -> None:
+        try:
+            info = os.lstat(path)
+        except OSError:
+            return
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            return
+        if hasattr(os, "getuid") and info.st_uid != os.getuid():
+            return
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+    def _remove_marker(self, *, pid: Optional[int] = None) -> None:
+        path = self._marker_path
+        marker = self._read_marker()
+        if not marker:
+            return
+        if marker.get("scope") != self.scope_token:
+            return
+        if pid is not None and marker.get("pid") != pid:
+            return
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+
+    def _reconcile_marker(self) -> None:
+        path = self._marker_path
+        if not os.path.lexists(path):
+            return
+        marker = self._read_marker()
+        if not marker:
+            self._clear_invalid_marker(path)
+            return
+        recorded_scope = marker.get("scope")
+        if recorded_scope != self.scope_token:
+            if isinstance(recorded_scope, str) and recorded_scope:
+                raise SidecarUnavailable("state directory ownership conflict")
+            self._clear_invalid_marker(path)
+            return
+        pid = marker.get("pid")
+        started = marker.get("start_time")
+        if (
+            isinstance(pid, int)
+            and _pid_alive(pid)
+            and isinstance(started, int)
+            and _process_start_time(pid) == started
+        ):
+            _terminate_pid(pid)
+        self._remove_marker(pid=pid if isinstance(pid, int) else None)
+
+    def _write_marker(
+        self, pid: int, binary: Path, config_path: Path
+    ) -> None:
+        payload = json.dumps(
+            {
+                "pid": pid,
+                "start_time": _process_start_time(pid),
+                "binary": str(Path(binary).resolve()),
+                "config": str(Path(config_path).resolve()),
+                "scope": self.scope_token,
+                "started_at": time.time(),
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+        try:
+            write_file_atomic(
+                self._marker_path, payload, prefix=".yggstack.managed."
+            )
+        except OSError:
+            raise SidecarUnavailable(
+                "sidecar marker could not be written"
+            ) from None

@@ -161,6 +161,7 @@ PUBLIC_NAMES = [
     "deque",
     "done_frame",
     "encode_frame",
+    "ensure_state_layout",
     "error_frame",
     "file_data_start_frame",
     "file_get_from_frame",

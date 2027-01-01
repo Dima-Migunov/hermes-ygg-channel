@@ -18,14 +18,24 @@ from typing import Any, Optional
 logger = logging.getLogger(__name__)
 
 try:
-    from .tools_names import PLATFORM_NAME, UI_TOOL_NAMES, registered_tool_name
+    from . import _sibling
 except ImportError:
-    from tools_names import PLATFORM_NAME, UI_TOOL_NAMES, registered_tool_name
+    import _sibling
 
-try:
-    from . import results
-except ImportError:
-    import results
+    _sibling_path = getattr(_sibling, "__file__", None)
+    if _sibling_path is None or (
+        Path(_sibling_path).resolve().parent
+        != Path(__file__).resolve().parent
+    ):
+        raise ImportError(
+            "refusing to load _sibling from outside the plugin directory"
+        ) from None
+
+_tools_names = _sibling.import_sibling("tools_names", __package__, __file__)
+PLATFORM_NAME = _tools_names.PLATFORM_NAME
+UI_TOOL_NAMES = _tools_names.UI_TOOL_NAMES
+registered_tool_name = _tools_names.registered_tool_name
+results = _sibling.import_sibling("results", __package__, __file__)
 
 UI_CONTRACT_DIR = Path(__file__).resolve().parent / "ui_contract"
 # This is the renderer's generative-ui contract version, not the wire hello.
@@ -53,10 +63,9 @@ def configure(service: Any) -> None:
 def _get_service() -> Any:
     global _service
     if _service is None:
-        try:
-            from . import gateway_adapter
-        except ImportError:
-            import gateway_adapter
+        gateway_adapter = _sibling.import_sibling(
+            "gateway_adapter", __package__, __file__
+        )
         _service = gateway_adapter.ChannelService.get()
     return _service
 

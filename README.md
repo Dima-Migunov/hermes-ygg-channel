@@ -37,9 +37,34 @@ hermes plugins update ygg-channel
 hermes gateway restart
 ```
 
-Updating re-resolves the plugin's Python dependencies, including the floating
+Mutable state (`ygg.key`, `ygg.conf`, `allowlist.json`, the managed `yggstack/`
+tree, and the sidecar marker) lives outside the plugin checkout in the
+profile-scoped external state directory, so standard updates need no gateway
+stop, `chmod`, directory cleanup, or state environment variables. Updating
+re-resolves the plugin's Python dependencies, including the floating
 `hermes-channel-common` default-branch source; there is no separate shared
-plugin to update.
+plugin to update. The declared `hermes-channel-common>=0.5` requirement stays
+unchanged, so updates do not add a new dependency-consent prompt. If Hermes does
+not hot-activate new Python code automatically, a normal gateway restart loads
+it; startup reports a clear diagnostic naming `hermes-channel-common` if an old
+shared library without the state helpers is still loaded.
+
+One-time legacy 0.16.x upgrade: the old release keeps its state and sidecar
+binary in the plugin checkout and its unmarked `yggstack` child could still be
+alive across a hot reload. Stop the gateway once before the first update and
+start it normally afterward:
+
+```bash
+hermes gateway stop
+hermes plugins update ygg-channel
+hermes gateway start
+```
+
+The new version migrates legacy `ygg.key`, `ygg.conf`, `allowlist.json`, and
+the verified `yggstack/` tree automatically on first start. After that, updates
+work with the gateway running without stop/chmod/cleanup/environment steps. If
+the plugin is disabled, Hermes loads no code: enable/load it once to migrate
+before deleting or updating a disabled legacy copy.
 
 ## Settings
 
@@ -48,12 +73,12 @@ Every setting is an optional environment variable declared in `plugin.yaml`.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `HERMES_YGG_PORT` | `4242` | Public port on the node's Yggdrasil address. |
-| `HERMES_YGG_LOCAL_PORT` | `4242` | Loopback port of the plugin listener. |
+| `HERMES_YGG_LOCAL_PORT` | `0` (OS-assigned) | Loopback listener port; `0` binds an ephemeral port and the sidecar maps the public port to the actual bound port. Non-zero values are honored exactly; an occupied explicit port fails startup naming the setting and port. |
 | `HERMES_YGG_PEERS` | bundled snapshot | Peer URIs that replace the bundled snapshot. |
 | `HERMES_YGG_ALLOWLIST` | empty | Bootstrap client public keys. |
-| `HERMES_YGG_BIN` | unset | Local `yggstack` executable; skips the download. |
-| `HERMES_YGG_STATE_DIR` | plugin directory | `ygg.key`, `ygg.conf`, `allowlist.json`, `yggstack/`. |
-| `HERMES_YGG_FILES_DIR` | unset | Directory the assistant may offer through `ygg_serve_files` and expose as the `Served files` managed-files root when readable; unset disables file delivery and leaves only `Home`. |
+| `HERMES_YGG_BIN` | unset | Local `yggstack` executable; skips the download without disabling state migration. |
+| `HERMES_YGG_STATE_DIR` | profile-scoped external dir | Override for `ygg.key`, `ygg.conf`, `allowlist.json`, and `yggstack/`; resolving inside the plugin directory is rejected. |
+| `HERMES_YGG_FILES_DIR` | unset | Directory the assistant may offer through `ygg_serve_files` and expose as the `Served files` managed-files root when readable; unset disables file delivery and leaves only `Home`. Multiple profiles may share it. |
 | `HERMES_YGG_MAX_CONNECTIONS` | `64` | Concurrent TCP connections, including unauthenticated ones. |
 | `HERMES_YGG_MAX_PROMPTS_PER_CLIENT` | `2` | Prompts in flight per client key. |
 | `HERMES_YGG_MAX_PROMPTS_PER_MINUTE` | `30` | Prompts per client key in a sliding 60-second window. |
@@ -65,12 +90,71 @@ never echoes the value.
 
 ## Sidecar and state
 
+Mutable state lives outside the plugin checkout in a profile-scoped external
+directory resolved without Hermes imports. For an installed plugin at
+`<home>/plugins/ygg-channel` the default is
+`<home>/plugin-state/ygg-channel`; a profile install at
+`<home>/profiles/<profile>/plugins/ygg-channel` resolves to
+`<home>/profiles/<profile>/plugin-state/ygg-channel`, so profiles never share
+keys, allowlists, sidecar binaries, markers, or loopback ports by default. A
+non-standard checkout falls back to
+`<HERMES_HOME or ~/.hermes>/plugin-state/<plugin-name>`. `HERMES_YGG_STATE_DIR`
+overrides the location; an override resolving inside the plugin directory is
+rejected with a diagnostic naming the setting and path.
+
+- Startup claims the state directory for the resolved plugin/profile scope
+  before reading, migrating, or writing state. The owner marker
+  `.hermes-state-owner.json` (mode `0600`) carries only a version and scope
+  token, never key material. A directory owned by another scope — including a
+  shared explicit `HERMES_YGG_STATE_DIR` — fails closed with an ownership
+  conflict without reading or changing the owner's key, allowlist, sidecar, or
+  marker. Symlinked, foreign-owned, unreadable, or malformed markers fail
+  closed.
+- Startup automatically tightens owned permissive state paths to owner-only
+  permissions (`0700` directories, `0600` regular files, `0700` executables)
+  without manual `chmod` or state moves. Symlinked, foreign-owned, or
+  unrepairable paths fail closed with a path-naming diagnostic and no key
+  exposure. The key file is private (`0600`) and never overwritten; an empty,
+  unreadable, or malformed key stops the sidecar and names the path.
+- The managed `yggstack/` tree, binary, stamps, trust/config files, and
+  `yggstack.managed.json` marker live in the external state directory. The
+  marker records pid, process start time, binary path, config path, and scope;
+  it is written privately on spawn and removed on stop/child exit. A previous
+  scoped child is terminated before a replacement starts (no duplicate
+  listener); invalid stale markers are cleared without signalling unrelated
+  processes, while a foreign-scope marker fails closed with an ownership
+  conflict and is never used to kill another profile's child.
+- On first start after upgrading from a legacy plugin-local layout (only when
+  `HERMES_YGG_STATE_DIR` is not set), startup validates/stops a legacy owned
+  `yggstack` child if its marker is present, migrates `ygg.key`, `ygg.conf`,
+  `allowlist.json`, and `yggstack/` through the shared helper, and repairs
+  permissions. Existing external entries win; symlinked, foreign-owned, and
+  non-regular runtime entries are skipped; the operation is idempotent. Setting
+  `HERMES_YGG_BIN` alone still migrates state; setting `HERMES_YGG_STATE_DIR`
+  disables automatic migration. A migrated binary is still verified against
+  its pinned SHA-256/stamp before execution; a mismatched or missing binary is
+  re-provisioned through the verified download path and never executed as-is.
+- `hermes plugins remove` deletes only the plugin checkout; external state
+  stays owner-only and is reused on reinstall. Delete it explicitly per profile
+  to reset identity and sidecar state, for example
+  `rm -rf ~/.hermes/plugin-state/ygg-channel` (or
+  `~/.hermes/profiles/<profile>/plugin-state/ygg-channel`); other profiles'
+  state is untouched.
+
 The plugin runs the pinned `yggstack` release `1.0.8` from its own GitHub
 release assets, attached to the plugin release matching its version in
 `plugin.yaml`. The download is verified against the pinned SHA-256 digest
 before it is stored or executed; a mismatch leaves the platform `unavailable`
 and the binary is never run. `HERMES_YGG_BIN` points at a local executable for
 air-gapped hosts and skips the download entirely.
+
+By default the loopback listener binds `127.0.0.1` on an OS-assigned ephemeral
+port (`HERMES_YGG_LOCAL_PORT` unset or `0`), and the sidecar's `-remote-tcp`
+mapping uses the actual bound port so multiple profiles can run concurrently on
+one host without local port conflicts. The public Yggdrasil port stays `4242`
+(or `HERMES_YGG_PORT`); an explicit non-zero local port is honored exactly and
+an occupied explicit port fails startup with an actionable diagnostic naming
+`HERMES_YGG_LOCAL_PORT` and the port.
 
 The sidecar runs as an unprivileged child process:
 
@@ -80,9 +164,7 @@ yggstack -useconffile <state>/ygg.conf -remote-tcp <public>:127.0.0.1:<local>
 
 `ygg.conf` is composed on every start from `yggstack -genconf -json` with the
 persisted `ygg.key` and the effective peer list. `-autoconf` is never used,
-because it silently generates a new identity on every start. The key file is
-private (`0600`) and never overwritten; an empty, unreadable, or malformed key
-stops the sidecar and names the path.
+because it silently generates a new identity on every start.
 
 If the sidecar exits unexpectedly, the plugin restarts it with a growing,
 capped delay and keeps retrying — including after a restart attempt that
@@ -420,8 +502,19 @@ Paths are confined to the policy roots: `Home` plus the plugin served-files
 folder (`HERMES_YGG_FILES_DIR` / config `files_dir`) when it is an existing
 readable directory, or one locked root via `HERMES_DASHBOARD_FILES_ROOT` or a
 hosted `/opt/data` (`HERMES_HOME=/opt/data`). When locked, `can_change_path`
-is false and only the `Files` root is returned. Credential paths such as
-`.env` and `~/.ssh` are hidden from listings and refused with `path_forbidden`.
+is false and only the `Files` root is returned. Multiple profiles may configure
+the same `files_dir`: only served files under it are shared, while each profile
+keeps its own state directory, key/address, allowlist, sidecar, and marker.
+Concurrent managed-files mutations across profiles sharing one root are
+serialized through the shared library's per-user runtime locks outside the
+served root; upload commits fail with `conflict` if the target changed since the
+upload began, competing uploads to the same new path yield one success and one
+`conflict`, and `.hermes-upload-*` temp names are hidden from listings and
+refused for direct access. No profile state, lock, or ownership marker is
+written inside `files_dir`; same-user profiles are the supported coordination
+scope (cross-user shared roots are unsupported unless users coordinate through
+matching lock-directory permissions). Credential paths such as `.env` and
+`~/.ssh` are hidden from listings and refused with `path_forbidden`.
 A blank or whitespace-only path resolves to the shared policy default root
 (`Home` unless locked), not `invalid_path`; the shared operations then apply
 their normal rules (for example reading the root directory answers

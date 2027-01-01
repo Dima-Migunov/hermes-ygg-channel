@@ -34,7 +34,7 @@ def test_defaults_match_the_documented_values(clean_env):
     config = transport.load_config()
 
     assert config.public_port == 4242
-    assert config.local_port == 4242
+    assert config.local_port == 0
     assert config.max_connections == 64
     assert config.max_prompts_per_client == 2
     assert config.max_prompts_per_minute == 30
@@ -69,6 +69,9 @@ def test_env_overrides_are_applied():
 @pytest.mark.parametrize("name", INT_VARIABLES)
 @pytest.mark.parametrize("value", ["0", "-1", "1.5", "lots"])
 def test_invalid_integer_settings_fail_with_the_name(name, value):
+    if name == "HERMES_YGG_LOCAL_PORT" and value == "0":
+        assert transport.load_config({name: value}).local_port == 0
+        return
     with pytest.raises(transport.ConfigError) as excinfo:
         transport.load_config({name: value})
 

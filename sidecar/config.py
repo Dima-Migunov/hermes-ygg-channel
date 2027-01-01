@@ -7,27 +7,19 @@ import os
 import subprocess
 from pathlib import Path
 try:
-    from ..transport import (
-        PRIVATE_KEY_RE,
-        ChannelConfig,
-        ConfigError,
-        parse_peers,
-        read_safe_bytes,
-        repair_state_permissions,
-        require_safe_state_directory,
-        write_file_atomic,
-    )
+    from .. import _sibling
 except ImportError:
-    import transport
+    import _sibling
 
-    PRIVATE_KEY_RE = transport.PRIVATE_KEY_RE
-    ChannelConfig = transport.ChannelConfig
-    ConfigError = transport.ConfigError
-    parse_peers = transport.parse_peers
-    read_safe_bytes = transport.read_safe_bytes
-    repair_state_permissions = transport.repair_state_permissions
-    require_safe_state_directory = transport.require_safe_state_directory
-    write_file_atomic = transport.write_file_atomic
+_transport = _sibling.import_sibling("transport", __package__, __file__)
+PRIVATE_KEY_RE = _transport.PRIVATE_KEY_RE
+ChannelConfig = _transport.ChannelConfig
+ConfigError = _transport.ConfigError
+parse_peers = _transport.parse_peers
+read_safe_bytes = _transport.read_safe_bytes
+repair_state_permissions = _transport.repair_state_permissions
+require_safe_state_directory = _transport.require_safe_state_directory
+write_file_atomic = _transport.write_file_atomic
 from hermes_channel_common.state import PrivateStateError, ensure_private_path
 from .errors import SidecarError
 PEERS_PATH = Path(__file__).with_name("peers.txt")
