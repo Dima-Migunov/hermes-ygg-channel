@@ -58,7 +58,9 @@ optional_env:
     password: false
   - name: HERMES_YGG_FILES_DIR
     description: >
-      Directory the assistant may offer files from through `serve_files`.
+      Directory the assistant may offer files from through `serve_files`,
+      also exposed as the managed-files Served files root when readable.
+      Multiple profiles may share it while keeping separate state.
       Unset disables assistant-to-user file delivery.
     prompt: Served files directory (or empty to disable file delivery)
     password: false
